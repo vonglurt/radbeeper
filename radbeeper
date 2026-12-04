@@ -3312,7 +3312,8 @@ def summarise(directory=None, cpm_per_usvh=DEFAULT_CPM_PER_USVH):
         c = counters.setdefault(serial, {
             "serial": serial, "rows": 0, "counts": 0, "seconds": 0.0,
             "first": None, "last": None, "peak": None, "days": {},
-            "hours": {}, "latest": [], "sites": set()})
+            "hours": {}, "latest": [], "sites": set(),
+            "peak_row": None, "prev": None, "open": False, "scatter": {}})
         for when, cells in read_rows(path):
             try:
                 counts = int(cells[2])
@@ -3330,8 +3331,32 @@ def summarise(directory=None, cpm_per_usvh=DEFAULT_CPM_PER_USVH):
             c["seconds"] += seconds
             c["first"] = when if c["first"] is None else min(c["first"], when)
             c["last"] = when if c["last"] is None else max(c["last"], when)
+            # THE ROWS EITHER SIDE OF THE PEAK, kept as they go past. Which
+            # row is the peak is not known until the last of them, and
+            # keeping every row to look back at afterwards is three hundred
+            # thousand of them; so the row before is held as each new peak
+            # is found, and the row after is the next one through. See
+            # isolated_peak.
+            rate = counts / seconds if seconds > 0 else None
+            if c["open"]:
+                c["peak_row"]["after"] = (when, rate)
+                c["open"] = False
             if peak is not None and (c["peak"] is None or peak > c["peak"]):
                 c["peak"] = peak
+                c["peak_row"] = {"when": when, "counts": counts,
+                                 "seconds": seconds, "rate": rate,
+                                 "before": c["prev"], "after": None}
+                c["open"] = True
+            c["prev"] = (when, rate)
+            # HOW THE COUNTS SCATTER, an hour at a time. See counting().
+            src = cells[10] if len(cells) > 10 else ""
+            if src == SRC_LIVE and SCATTER_SHORTEST <= seconds <= SCATTER_LONGEST:
+                hour = int(when // 3600)
+                s = c["scatter"].setdefault(hour, [0, 0, 0.0, 0.0])
+                s[0] += 1
+                s[1] += counts
+                s[2] += seconds
+                s[3] += counts * counts / seconds
             if len(cells) > 11 and cells[11]:
                 c["sites"].add(cells[11])
             # An hour is the plot's resolution: eleven days of thirty-second
@@ -3388,6 +3413,176 @@ def hour_series(counter):
         out.append((hour * 3600.0, h["counts"] * 60.0 / h["seconds"],
                     h["peak"]))
     return out
+
+
+# How far clear of the next a peak must stand to be drawn over the top of the
+# hourly chart rather than set its scale: a decade.
+AXIS_GAP = 10.0
+# The most hours that can be drawn over the top. More than this a decade
+# clear of the rest is not an hour or two that went wrong, it is the record.
+AXIS_MOST_OVER = 8
+# The fewest hourly peaks there have to be before any is called clear of the
+# rest: a day of them. Two hours of record has no "rest".
+AXIS_LEAST_HOURS = 24
+# How far apart, in the chart's units, two marks over the top must be for
+# both to carry their number: "189,720 CPM" is about seventy wide.
+OVER_LABEL_GAP = 80.0
+
+
+# PORT: replaced by src/export.rs :: axis_peak() -- same name, the same gap rule
+def axis_peak(peaks):
+    """The largest hourly peak the chart's scale is drawn to, or None.
+
+    ONE ROW USED TO SET THE PAPER. The top of the axis was the decade above
+    the highest value on it, peaks included, so a single half-minute at
+    189,720 CPM on a counter whose hours peak in the hundreds put two empty
+    decades over everything else and pressed the month into the foot of the
+    chart. The record is not wrong to have that row -- it is what the counter
+    logged -- but the scale is a choice, and it should be the scale of the
+    record rather than of its worst moment.
+
+    SO A PEAK A DECADE CLEAR OF THE NEXT DOES NOT SET IT. The peaks are taken
+    highest first; wherever one of the top AXIS_MOST_OVER stands more than
+    AXIS_GAP times the one below it, it and everything above it are left off
+    the scale -- and drawn anyway, as a mark on the top edge with its value
+    (see svg_plot), and listed under the chart. A tail that climbs a step at
+    a time is all kept: only a gap of a decade parts a peak from the rest.
+    """
+    p = sorted(peaks, reverse=True)
+    if not p:
+        return None
+    k = 0
+    if len(p) >= AXIS_LEAST_HOURS:
+        for i in range(min(AXIS_MOST_OVER, len(p) - 1)):
+            if p[i] > AXIS_GAP * p[i + 1]:
+                k = i + 1
+    return p[k]
+
+
+# PORT: replaced by src/export.rs :: axis_range() -- same name, the same decades
+def axis_range(series):
+    """(lo, hi) of the hourly chart's log axis, on decades; None if empty.
+
+    The foot is the decade under the lowest value on the chart, as it always
+    was. The top is the decade over the hourly means and the peaks
+    axis_peak keeps: a mean is never left off, because the mean is the
+    measurement and the peaks are its weather.
+    """
+    import math
+    means = [m for _t, m, _p in series if m > 0]
+    peaks = [p for _t, _m, p in series if p]
+    values = means + peaks
+    if not values:
+        return None
+    kept = axis_peak(peaks)
+    top = means + ([kept] if kept is not None else [])
+    lo = 10.0 ** math.floor(math.log10(min(values)))
+    hi = 10.0 ** math.ceil(math.log10(max(top)))
+    if hi <= lo:
+        hi = lo * 10.0
+    return lo, hi
+
+
+# PORT: replaced by src/export.rs :: over_axis() -- same name
+def over_axis(series):
+    """[(hour, peak)] for every hourly peak above the top of the chart."""
+    r = axis_range(series)
+    if r is None or len(series) < 2:
+        return []
+    return [(t, p) for t, _m, p in series if p and p > r[1]]
+
+
+# A neighbour of the peak row has to be this close to it, in seconds, to be
+# "the row either side" -- a row on the far side of a gap is not.
+ISOLATED_WITHIN = 90.0
+# And has counted under this fraction of its rate, as its reciprocal.
+ISOLATED_RATIO = 10.0
+
+
+# PORT: replaced by src/export.rs :: isolated_peak() -- same name, the same two tests
+def isolated_peak(c):
+    """(before, after) rates, in counts a second, if the highest peak is one
+    row standing alone; None otherwise.
+
+    THE PEAK CARD IS ONE NUMBER, and a number cannot say whether it was a
+    minute of something or one row of nothing. So the row that holds it is
+    looked at with the rows either side: when both are within
+    ISOLATED_WITHIN seconds of it and each counted under a tenth of its rate,
+    the peak is one row on its own, and the page says so beside it -- and
+    keeps it, because it is what the counter logged. A source carried past
+    the tube raises the rows around it too; this does not fire for that.
+    """
+    r = c.get("peak_row")
+    if not r or r["rate"] is None:
+        return None
+    before, after = r["before"], r["after"]
+    if before is None or after is None:
+        return None
+    if before[1] is None or after[1] is None:
+        return None
+    if (abs(r["when"] - before[0]) > ISOLATED_WITHIN
+            or abs(after[0] - r["when"]) > ISOLATED_WITHIN):
+        return None
+    if not (ISOLATED_RATIO * before[1] < r["rate"]
+            and ISOLATED_RATIO * after[1] < r["rate"]):
+        return None
+    return before[1], after[1]
+
+
+# The rows the scatter is measured on: live, and a whole half minute long.
+SCATTER_SHORTEST = 29.0
+SCATTER_LONGEST = 31.5
+# The fewest such rows an hour needs to be measured at all.
+SCATTER_LEAST_ROWS = 100
+# The fewest measured hours before the page gives a verdict: a day of them.
+SCATTER_LEAST_HOURS = 24
+# Under this is Poisson-like. One hour of 120 rows measures the dispersion to
+# about 0.13, so a tube that is counting honestly comes under it in very
+# nearly every hour.
+SCATTER_POISSON = 1.3
+
+
+# PORT: replaced by src/export.rs :: counting() -- same name, the same Pearson sum
+def counting(c):
+    """How the counter's half-minute counts scatter within the hour.
+
+    (median dispersion, hours under SCATTER_POISSON, hours measured), or None
+    when fewer than SCATTER_LEAST_HOURS hours could be measured.
+
+    A GEIGER TUBE IS A POISSON SOURCE, AND THAT IS A TEST. Counts from a tube
+    in a steady room scatter by exactly as much as their own number allows --
+    a variance equal to the mean -- and an hour is short enough for the room
+    to be steady in. So within each hour the dispersion of the row counts is
+    worked out, and for an honest tube it is 1. A counter that gives bursts of
+    counts that are not the room -- a tube breaking down, high voltage that
+    wanders, noise on its power -- scatters several times more, and no
+    averaging of its rows makes them a measurement of the room.
+
+    PEARSON'S, NOT THE VARIANCE OVER THE MEAN OF THE COUNTS. Rows are not all
+    one length -- one counter writes thirty-second rows and another
+    thirty-one -- and scaling them to a common length scales the dispersion
+    with them. Each row is instead compared with what the hour's rate gives
+    for its own length: the sum of (N - r s)^2 / (r s), over n - 1, which is
+    1 for Poisson counts whatever the row lengths are. Expanded, it needs
+    only four sums kept as the rows go by: the rows, the counts, the seconds
+    and N^2/s -- (S/C) * Q - C, over n - 1.
+
+    LIVE ROWS ONLY, A HALF MINUTE LONG. A short row is the end of a session,
+    and a flash row is the counter's own memory read back after the fact; the
+    test is of the counts a reader saw arrive.
+    """
+    ds = []
+    for hour in sorted(c.get("scatter", {})):
+        n, counts, seconds, q = c["scatter"][hour]
+        if n < SCATTER_LEAST_ROWS or counts <= 0:
+            continue
+        ds.append((seconds / counts * q - counts) / (n - 1))
+    if len(ds) < SCATTER_LEAST_HOURS:
+        return None
+    ds.sort()
+    m = len(ds) // 2
+    median = ds[m] if len(ds) % 2 else (ds[m - 1] + ds[m]) / 2.0
+    return median, sum(1 for d in ds if d < SCATTER_POISSON), len(ds)
 
 
 # PORT: replaced by src/export.rs :: together() -- same counts-weighted mean, same sigma, same worst-pair z
@@ -3581,14 +3776,12 @@ def svg_plot(series, width=1120, height=1216, pad_l=52, pad_b=26, pad_t=28,
         return ""
     import math
     xs = [t for t, _m, _p in series]
-    values = [m for _t, m, _p in series if m > 0]
-    values += [p for _t, _m, p in series if p]
-    if not values:
+    # THE TOP IS THE RECORD'S, NOT ITS WORST HOUR'S: see axis_peak. A peak
+    # above it is drawn up to the edge and marked there with its value.
+    r = axis_range(series)
+    if r is None:
         return ""
-    lo = 10.0 ** math.floor(math.log10(min(values)))
-    hi = 10.0 ** math.ceil(math.log10(max(values)))
-    if hi <= lo:
-        hi = lo * 10.0
+    lo, hi = r
     span_y = math.log10(hi) - math.log10(lo)
     t0, t1 = xs[0], xs[-1]
     span = (t1 - t0) or 1.0
@@ -3656,9 +3849,32 @@ def svg_plot(series, width=1120, height=1216, pad_l=52, pad_b=26, pad_t=28,
         out.append('<text class="xlab" x="%.1f" y="%d">%s</text>'
                    % (x, height - 8, time.strftime("%b %-d", time.localtime(t))))
     out.append('<path class="peak" d="%s"/>'
-               % path([(t, p) for t, _m, p in series]))
+               % path([(t, None if p is None else min(p, hi))
+                       for t, _m, p in series]))
     out.append('<path class="mean" d="%s"/>'
                % path([(t, m) for t, m, _p in series]))
+    # OVER THE TOP, AND SAID SO. The trace runs up to the edge, and the edge
+    # carries a mark and the number the paper had no room for: a peak left
+    # off the scale is not a peak left off the chart.
+    #
+    # ONE NUMBER PER STRETCH OF EDGE. Two hours over the top in one night are
+    # a pixel apart, and two labels a pixel apart are one smudge; so a mark
+    # within OVER_LABEL_GAP of the last labelled one gets its mark and no
+    # number, and the note under the chart lists every one of them.
+    labelled = None
+    for t, p in over_axis(series):
+        x = X(t)
+        out.append('<path class="over" d="M%.1f %dL%.1f %dL%.1f %dZ"/>'
+                   % (x - 5, pad_t + 9, x, pad_t, x + 5, pad_t + 9))
+        if labelled is not None and x - labelled < OVER_LABEL_GAP:
+            continue
+        labelled = x
+        if x <= pad_l + iw / 2.0:
+            cls, lx = "overlab", x + 8
+        else:
+            cls, lx = "overlab end", x - 8
+        out.append('<text class="%s" x="%.1f" y="%d">%s CPM</text>'
+                   % (cls, lx, pad_t + 9, "{:,}".format(int(p))))
     out.append('<text class="ycap" x="%d" y="%d">CPM, log</text>'
                % (pad_l - 44, pad_t - 14))
     out.append("</svg>")
@@ -3744,6 +3960,12 @@ def page_head(title, extra=()):
       "stroke-linejoin:round;stroke-linecap:round}")
     a(".plot .peak{fill:none;stroke:var(--raised);stroke-width:.9;"
       "stroke-linejoin:round;stroke-linecap:round;opacity:.6}")
+    # A PEAK OVER THE TOP is the warm of the trace it ends, and solid rather
+    # than a hair of it, because it is the one thing on the chart that was
+    # moved to fit.
+    a(".plot .over{fill:var(--raised);stroke:none}")
+    a(".plot .overlab{fill:var(--raised);text-anchor:start}")
+    a(".plot .overlab.end{text-anchor:end}")
     # One colour per tube, shared by its line and its key, so the overlay is
     # read by colour and needs no legend anywhere else. They are the first
     # four of the window's needles.
@@ -3775,6 +3997,9 @@ def page_head(title, extra=()):
     # notes under its charts too, and with no rule they were set as body
     # text, as loud as the paragraph they are a footnote to.
     a(".note{color:var(--dim);font-size:.85rem;max-width:68ch}")
+    # A counter whose counts do not scatter as a tube's do is the one note
+    # on the page that is a warning, and it is set as one.
+    a(".note.warn{color:var(--warn)}")
     a(".about{background:var(--card);border:1px solid var(--line);"
       "border-radius:10px;padding:1.2rem 1.4rem;margin-top:2.6rem}")
     a(".about h3{margin:0 0 .4rem;font-size:1.05rem}")
@@ -3911,17 +4136,62 @@ def render_html(counters, sites, cpm_per_usvh=DEFAULT_CPM_PER_USVH,
               + "</div>")
 
         card("Mean", "%.1f CPM" % c["cpm"], "%.3f uSv/h" % c["usvh"])
+        # THE PEAK KEEPS ITS NUMBER, AND SAYS WHAT IT IS. See isolated_peak.
+        alone = isolated_peak(c)
         card("Highest 3s peak",
              "--" if c["peak"] is None else "%.0f CPM" % c["peak"],
              "" if c["peak"] is None
-             else "%.3f uSv/h" % (c["peak"] / cpm_per_usvh))
+             else "%.3f uSv/h" % (c["peak"] / cpm_per_usvh)
+             + (" \u00b7 one row, alone" if alone else ""))
         card("Rows", "{:,}".format(c["rows"]),
              "%.1f hours counted" % (c["seconds"] / 3600.0))
         card("Covering", when(c["first"]) if c["first"] else "--",
              "to " + (when(c["last"]) if c["last"] else "--"))
+        # DOES IT COUNT LIKE A TUBE? See counting. A card, because it is a
+        # property of the counter as much as its mean is, and two counters
+        # side by side are compared card by card.
+        tube = counting(c)
+        if tube is None:
+            card("Counting", "--",
+                 "fewer than %d full hours yet" % SCATTER_LEAST_HOURS)
+        else:
+            card("Counting",
+                 "Poisson-like" if tube[0] < SCATTER_POISSON else "bursty",
+                 "dispersion %.2f \u00b7 %.0f%% of %d hours under %.1f"
+                 % (tube[0], 100.0 * tube[1] / tube[2], tube[2],
+                    SCATTER_POISSON))
         if here:
             card("Site", here[2])
         a("</div>")
+        if alone:
+            r = c["peak_row"]
+            a('<p class="note">The highest 3-second peak is one row on its '
+              "own: %s, %s counts in %.0f s, %.2f a second, where the rows "
+              "either side counted %.2f and %.2f a second. Nothing either "
+              "side of it rose with it. It is shown as the counter logged "
+              "it.</p>"
+              % (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["when"])),
+                 "{:,}".format(r["counts"]), r["seconds"], r["rate"],
+                 alone[0], alone[1]))
+        if tube is not None and tube[0] < SCATTER_POISSON:
+            a('<p class="note">Within each hour, this counter\'s half-minute '
+              "counts scatter as much as chance makes a Geiger tube's "
+              "scatter, and no more: a median dispersion of %.2f over %d "
+              "hours, where 1 is a tube counting a steady room, and %.0f%% "
+              "of them under %.1f. It counts the way a Geiger tube does.</p>"
+              % (tube[0], tube[2], 100.0 * tube[1] / tube[2],
+                 SCATTER_POISSON))
+        elif tube is not None:
+            a('<p class="note warn">Within each hour, this counter\'s '
+              "half-minute counts scatter %.1f times as much as chance "
+              "allows a Geiger tube: that is the median dispersion over %d "
+              "hours, where 1 is a tube counting a steady room, and only "
+              "%.0f%% of them come under %.1f. The counts vary far more "
+              "than a tube's can by chance &mdash; look at the tube, its "
+              "high voltage or its power before reading its numbers as the "
+              "room.</p>"
+              % (tube[0], tube[2], 100.0 * tube[1] / tube[2],
+                 SCATTER_POISSON))
 
         series = hour_series(c)
         chart = svg_plot(series)
@@ -3935,6 +4205,18 @@ def render_html(counters, sites, cpm_per_usvh=DEFAULT_CPM_PER_USVH,
               'highest 3-second peak in the hour</span>'
               '<span>a break in the line is an hour with no recording</span>'
               '</div></div>')
+            over = over_axis(series)
+            if over:
+                a('<p class="note">Above the top of the chart, and marked on '
+                  "its edge with its value: "
+                  + "; ".join("%s CPM, the highest 3-second peak in the hour "
+                              "from %s" % ("{:,}".format(int(p)), when(t))
+                              for t, p in over)
+                  + ". The scale is drawn to the hourly means and to the "
+                  "peaks that are not a decade clear of all the rest, so one "
+                  "hour cannot press every other into the foot of the paper. "
+                  "Nothing is left out: the rows are in the log as the "
+                  "counter wrote them.</p>")
 
         a("<h2>By day</h2>")
         a('<div class="tablewrap"><table><thead><tr><th>Day</th>'

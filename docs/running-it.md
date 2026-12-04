@@ -91,6 +91,21 @@ minute by the hour, a by-day table and the latest rows. **No JavaScript, no web
 fonts, no CDN** — the chart is SVG the program draws itself, and the full record
 is one link away as the file it already lives in.
 
+Three things on it are judgements about the record rather than copies of it,
+and each says how it was made:
+
+- **Counting** — a card per counter: *Poisson-like* when its half-minute
+  counts scatter within the hour as a Geiger tube's must (a median dispersion
+  near 1), *bursty* when they scatter far more, with a note to look at the
+  tube, its high voltage or its power before reading the numbers as the room.
+  It needs a day of hours with a hundred live half-minute rows each.
+- **One row, alone** — on the highest-peak card, when that peak is a single
+  row and the rows either side counted under a tenth of its rate. The peak is
+  still shown; the note names the row and its neighbours.
+- **Over the top** — a peak a decade clear of every other hour's does not set
+  the chart's scale. It is drawn to the top edge, marked with its value, and
+  listed under the chart.
+
 **`random.html` is written beside it** whenever there are emissions to account
 for, and the index links to it. It is the one claim on the front page a reader
 cannot check by looking — 256 bits out of decay — so the audit gets its own

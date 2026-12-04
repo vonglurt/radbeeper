@@ -494,12 +494,12 @@ Both deal a row's counts over its seconds as evenly as whole numbers go, so an a
 
 | Page | Rust | Python | Pinned |
 |---|---|---|---|
-| The report (`index.html` or `monitor.html`) and `random.html` | [`export`](https://github.com/vonglurt/radbeeper/blob/main/src/export.rs#L2421-L2540), [`render_html`](https://github.com/vonglurt/radbeeper/blob/main/src/export.rs#L997-L1536), [`render_random_html`](https://github.com/vonglurt/radbeeper/blob/main/src/export.rs#L1933-L2399) | `cmd_export` in `radbeeper` | yes, by `TestTheTwoExportsWriteTheSamePages` |
+| The report (`index.html` or `monitor.html`) and `random.html` | [`export`](https://github.com/vonglurt/radbeeper/blob/main/src/export.rs#L2789-L2908), [`render_html`](https://github.com/vonglurt/radbeeper/blob/main/src/export.rs#L1273-L1904), [`render_random_html`](https://github.com/vonglurt/radbeeper/blob/main/src/export.rs#L2301-L2767) | `cmd_export` in `radbeeper` | yes, by `TestTheTwoExportsWriteTheSamePages` |
 | The frame browser | [`write_pages`](https://github.com/vonglurt/radbeeper/blob/main/src/browser.rs#L62-L110), `export --frames-page` | none | no |
 | The drums page, `drums.html` | [`write_page`](https://github.com/vonglurt/radbeeper/blob/main/src/longpage.rs#L796-L818), `export --drums-page` | none | no |
 | The site: landing page and every document in `docs/` | [`build`](https://github.com/vonglurt/radbeeper/blob/main/src/site.rs#L1082-L1193), `radbeeper pages` | [`main`](https://github.com/vonglurt/radbeeper/blob/main/tools/landing.py#L599-L670) | yes, by `TestTheTwoSiteGeneratorsWriteTheSamePages` |
 
-`src/export.rs` has no plotting library; the charts are SVG written as strings ([`svg_plot`](https://github.com/vonglurt/radbeeper/blob/main/src/export.rs#L647-L744)). Matching the Python to the byte took the same float arithmetic in the same order, `libm` calls where Python calls them, and CPython's compensated `sum`; the file's head lists them.
+`src/export.rs` has no plotting library; the charts are SVG written as strings ([`svg_plot`](https://github.com/vonglurt/radbeeper/blob/main/src/export.rs#L882-L1011)). Matching the Python to the byte took the same float arithmetic in the same order, `libm` calls where Python calls them, and CPython's compensated `sum`; the file's head lists them.
 
 `src/longpage.rs` draws the day paper, the month paper and the temperature drum as inline SVG with no script ([`long_svg`](https://github.com/vonglurt/radbeeper/blob/main/src/longpage.rs#L388-L478), [`temp_svg`](https://github.com/vonglurt/radbeeper/blob/main/src/longpage.rs#L515-L601)), from what [`gather`](https://github.com/vonglurt/radbeeper/blob/main/src/longpage.rs#L96-L121) reads. It has no Python half because the long drums have none, which is why it is a flag on `export` and not part of the pinned page.
 

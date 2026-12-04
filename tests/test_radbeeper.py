@@ -1115,6 +1115,133 @@ class TestExport(unittest.TestCase):
         self.assertIn("&lt;script&gt;", html)
 
 
+
+def poisson(rng, mean):
+    """A Poisson draw by Knuth's method: stdlib random has none."""
+    limit, k, prod = math.exp(-mean), 0, rng.random()
+    while prod > limit:
+        k += 1
+        prod *= rng.random()
+    return k
+
+
+class TestTheRecordsShape(unittest.TestCase):
+    """The chart's scale, a peak that is one row, and how the counts scatter.
+
+    Each is something the page says about the record rather than a number it
+    copies out of it, so each is tested on a record made to have it.
+    """
+
+    spans = (3, 30, 300)
+
+    def setUp(self):
+        import shutil
+        import tempfile
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.base = time.mktime((2026, 11, 2, 0, 0, 0, 0, 1, -1))
+
+    def write(self, serial, rows):
+        """rows: (when, counts, seconds, peak_3) -> a dated log, live."""
+        with open(os.path.join(self.tmp, "cpm-%s-2026-11.tsv" % serial),
+                  "w") as f:
+            f.write(radbeeper.log_header(self.spans) + "\n")
+            for when, counts, seconds, peak in rows:
+                f.write(radbeeper.log_row(
+                    when, counts / seconds, counts, seconds, [None] * 3,
+                    [peak, None, None], radbeeper.SRC_LIVE, "") + "\n")
+
+    @staticmethod
+    def month_with_one_bad_row():
+        return [(h * 3600.0, 40.0 + h % 3,
+                 189720.0 if h == 30 else 100.0 + (h % 7) * 40.0)
+                for h in range(48)]
+
+    def test_a_peak_a_decade_clear_of_the_rest_is_drawn_over_the_top(self):
+        # ONE ROW DOES NOT SET THE PAPER, AND IS NOT HIDDEN EITHER.
+        series = self.month_with_one_bad_row()
+        self.assertEqual(radbeeper.axis_peak([p for _t, _m, p in series]),
+                         340.0)
+        self.assertEqual(radbeeper.axis_range(series), (10.0, 1000.0))
+        self.assertEqual(radbeeper.over_axis(series), [(30 * 3600.0, 189720.0)])
+        svg = radbeeper.svg_plot(series)
+        self.assertIn('class="over"', svg)
+        self.assertIn(">189,720 CPM</text>", svg)
+        self.assertNotIn(">10,000<", svg)
+        peak = svg.split('class="peak" d="')[1].split('"')[0]
+        self.assertNotIn(" -", peak, "the peak trace left the paper")
+
+    def test_a_climbing_tail_and_a_short_record_keep_every_peak(self):
+        tail = [50.0 * 1.5 ** (i % 12) for i in range(40)]
+        self.assertEqual(radbeeper.axis_peak(tail), max(tail))
+        short = [1e6 if i == 3 else 100.0 for i in range(10)]
+        self.assertEqual(radbeeper.axis_peak(short), 1e6)
+        self.assertEqual(radbeeper.axis_peak([100.0] * 30 + [1e5] * 9), 1e5)
+        self.assertIsNone(radbeeper.axis_peak([]))
+
+    def quiet(self, n, spike_at=None, after=20):
+        rows = []
+        for i in range(n):
+            when = self.base + i * 30
+            if i == spike_at:
+                rows.append((when, 9507, 31.0, 189720.0))
+            elif spike_at is not None and i == spike_at + 1:
+                rows.append((when, after, 30.0, 100.0))
+            else:
+                rows.append((when, 20, 30.0, 80.0 + i % 5 * 20))
+        return rows
+
+    def test_a_lone_row_is_called_one_and_kept(self):
+        self.write("S1", self.quiet(200, spike_at=100))
+        c = radbeeper.summarise(self.tmp)["S1"]
+        self.assertEqual(c["peak"], 189720.0)
+        self.assertEqual(radbeeper.isolated_peak(c), (20 / 30.0, 20 / 30.0))
+        html = radbeeper.render_html({"S1": c}, [])
+        self.assertIn("189720 CPM", html, "the peak keeps its number")
+        self.assertIn("one row, alone", html)
+        self.assertIn("9,507 counts in 31 s", html)
+
+    def test_a_burst_the_next_row_shares_is_not_alone(self):
+        self.write("S2", self.quiet(200, spike_at=100, after=3000))
+        c = radbeeper.summarise(self.tmp)["S2"]
+        self.assertIsNone(radbeeper.isolated_peak(c))
+        self.assertNotIn("one row, alone",
+                         radbeeper.render_html({"S2": c}, []))
+
+    def hours(self, serial, rng, burst):
+        rows = []
+        for i in range(26 * 120):
+            n = poisson(rng, 0.23 * 30) + (25 if burst and i % 5 == 0 else 0)
+            rows.append((self.base + i * 30, n, 30.0, None))
+        self.write(serial, rows)
+
+    def test_the_scatter_tells_a_tube_from_a_noisy_one(self):
+        rng = random.Random(5)
+        self.hours("T1", rng, False)
+        self.hours("N1", rng, True)
+        counters = radbeeper.summarise(self.tmp)
+        median, under, hours = radbeeper.counting(counters["T1"])
+        self.assertTrue(0.8 < median < 1.2, median)
+        self.assertGreaterEqual(hours, 25)
+        self.assertGreaterEqual(under, 23)
+        median, under, _hours = radbeeper.counting(counters["N1"])
+        self.assertGreater(median, 3.0)
+        self.assertEqual(under, 0)
+        html = radbeeper.render_html(counters, [])
+        tube = html.split("<h2>Counter T1</h2>")[1]
+        noisy = html.split("<h2>Counter N1</h2>")[1].split("<h2>Counter")[0]
+        self.assertIn("Poisson-like", tube)
+        self.assertIn('<p class="note warn">', noisy)
+        self.assertIn("look at the tube, its high voltage or its power", noisy)
+
+    def test_a_short_record_gives_no_verdict(self):
+        self.hours("T2", random.Random(1), False)
+        c = radbeeper.summarise(self.tmp)["T2"]
+        # Twenty-six hours is enough; the same counter with only its first
+        # twenty is not.
+        c["scatter"] = dict(sorted(c["scatter"].items())[:20])
+        self.assertIsNone(radbeeper.counting(c))
+
 class TestRandomPage(unittest.TestCase):
     """The audit page, which exists because the front page makes a claim.
 
