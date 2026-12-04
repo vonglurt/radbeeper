@@ -31,6 +31,9 @@ h2{font-size:1.1rem;margin:2.2rem 0 .6rem;font-weight:600}
 .plot .tick{stroke:var(--ink);stroke-width:1;stroke-opacity:.55}
 .plot .mean{fill:none;stroke:var(--trace);stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round}
 .plot .peak{fill:none;stroke:var(--raised);stroke-width:.9;stroke-linejoin:round;stroke-linecap:round;opacity:.6}
+.plot .over{fill:var(--raised);stroke:none}
+.plot .overlab{fill:var(--raised);text-anchor:start}
+.plot .overlab.end{text-anchor:end}
 .plot .tube{fill:none;stroke:currentColor;stroke-width:1.6;stroke-linejoin:round;stroke-linecap:round;opacity:.9}
 .plot .key{fill:currentColor;font-size:12px;text-anchor:start}
 .plot .t0{color:#8ccbfa}
@@ -45,6 +48,7 @@ h2{font-size:1.1rem;margin:2.2rem 0 .6rem;font-weight:600}
 .plotwrap .legend{color:var(--ink)}
 .legend i{display:inline-block;width:18px;height:0;border-top-width:2px;border-top-style:solid;vertical-align:middle;margin-right:.4rem}
 .note{color:var(--dim);font-size:.85rem;max-width:68ch}
+.note.warn{color:var(--warn)}
 .about{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:1.2rem 1.4rem;margin-top:2.6rem}
 .about h3{margin:0 0 .4rem;font-size:1.05rem}
 .about p{margin:.4rem 0;max-width:62ch}
@@ -142,7 +146,7 @@ code{background:var(--card);padding:.1rem .3rem;border-radius:4px}
 .h63{stroke:#fff5e6;stroke-width:2.40}
 </style></head><body><main>
 <h1>Days, months and the temperature</h1>
-<p class="sub">radbeeper 0.6.0 &middot; the record up to 2026-11-30 23:59 &middot; generated 2026-12-04 23:33</p>
+<p class="sub">radbeeper 0.6.0 &middot; the record up to 2026-11-30 23:59 &middot; generated 2026-12-04 23:48</p>
 <p class="sub"><a href="monitor.html">&larr; Radiation monitor</a> &middot; <a href="docs/reading-the-drum-spectrogram.html">how to read the drum</a></p>
 <section><h2>Days</h2>
 <p class="words">A line is one whole day, midnight to midnight, the newest at the foot. Left to right is how often something comes round: once every 8h at the left, to once every 2m at the right. A line stands up, and its pen turns hot and wide, where the counts of that day rose and fell at that period more than chance makes them. <b>A stripe that runs up through line after line, in the same place, is something arriving on that schedule day after day.</b> Green is ordinary: decay alone leaves every line green.</p>
