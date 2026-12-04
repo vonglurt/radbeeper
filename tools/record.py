@@ -237,8 +237,18 @@ class Screen:
             i += 1
             if ch == 0x0d:
                 self.x = 0
-            elif ch == 0x0a:
-                self.x = 0
+            elif ch in (0x0a, 0x0b, 0x0c):
+                # A LINE FEED GOES DOWN AND NOWHERE ELSE, as on a VT100: the
+                # column stays where it is. This put the cursor back at the
+                # left margin as well, which is what a newline LOOKS like on a
+                # screen -- but that is the tty driver turning "\n" into
+                # "\r\n" (ONLCR) before the bytes reach here, and curses turns
+                # that off. Its cursor_down IS a bare line feed, so every
+                # "\n" in a curses update landed its next characters in
+                # column 0: the Python monitor's labels came out as "29 30s"
+                # and "19900s", its "run" row lost its name, and the panel
+                # test failed on a screen nobody had ever actually seen.
+                # Vertical tab and form feed are line feeds too.
                 self._down()
             elif ch == 0x08:
                 self.x = max(0, self.x - 1)

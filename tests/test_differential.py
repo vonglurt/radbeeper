@@ -677,6 +677,15 @@ class TestTheTwoMonitorsDrawTheSameScreen(unittest.TestCase):
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         from fake_gmc import FakeGMC
         cast = os.path.join(tempfile.mkdtemp(), "m.cast")
+        # AN EMPTY HOME, SO THE SCREEN IS THE PROGRAM'S AND NOT THE MACHINE'S.
+        # The native monitor draws the day drum from whatever log is already
+        # in the state directory -- `--no-log` stops it writing one, not
+        # reading one -- and with no /var/lib/radbeeper to write to, that
+        # directory is ~/.local/share/radbeeper. On a machine that has ever
+        # had a counter plugged in, the drum took five rows, and the panel's
+        # lower half moved down by them in one monitor and not the other: the
+        # test failed or passed by whose laptop it ran on.
+        env = dict(os.environ, HOME=tempfile.mkdtemp())
         dev = FakeGMC(cpm=1800.0, seed=5)
         dev.start()
         try:
@@ -684,7 +693,7 @@ class TestTheTwoMonitorsDrawTheSameScreen(unittest.TestCase):
                 [sys.executable, self.RECORD, "capture", cast,
                  "--cols", "160", "--rows", "30", "--seconds", str(seconds),
                  "--"] + argv + ["-d", dev.path, "watch"],
-                cwd=ROOT, capture_output=True, timeout=seconds + 60)
+                cwd=ROOT, env=env, capture_output=True, timeout=seconds + 60)
         finally:
             dev.stop()
         out = subprocess.run(
@@ -1389,33 +1398,64 @@ class TestABackfillWritesNothingFromTheFuture(unittest.TestCase):
                                 out.append(line)
         return out
 
+    def in_one_slot(self, run):
+        """`run()`, repeated until it starts and ends in one 30 s slot.
+
+        Returns that slot's start and what `run` returned.
+
+        THE CUT IS THE BACKFILL'S, AND THE TEST CANNOT SEE IT. Both
+        implementations drop everything from the slot that is current WHEN
+        THEY RUN. This took the slot from before the image was built and
+        the backfill run, so a run that crossed a half-minute boundary had
+        its backfill rightly write the slot that had just finished -- and
+        the test called it a row from the future. It failed about one run
+        in thirty, at random, and said the program was wrong. The backfill's
+        cut lies between the slot before and the slot after, so when those
+        are the same slot it is that one, exactly; when they are not, the
+        run straddled a boundary and proves nothing either way, and goes
+        again.
+        """
+        import time
+        for _ in range(3):
+            before = (int(time.time()) // 30) * 30
+            result = run()
+            after = (int(time.time()) // 30) * 30
+            if before == after:
+                return before, result
+        self.fail("three runs in a row straddled a half-minute boundary")
+
     def test_the_python_writes_no_row_for_now_or_later(self):
         import argparse
         import tempfile
-        import time
-        cut = (int(time.time()) // 30) * 30
-        d = tempfile.mkdtemp()
-        path = os.path.join(d, "cpm-FUTURE1-now.tsv")
-        args = argparse.Namespace(spans=[3.0, 30.0, 300.0, 3000.0, 30000.0],
-                                  log_every=30.0, max_gap=10.0)
-        report = radbeeper.backfill(self.image(), args, 0.0, path=path)
+
+        def run():
+            d = tempfile.mkdtemp()
+            path = os.path.join(d, "cpm-FUTURE1-now.tsv")
+            args = argparse.Namespace(spans=[3.0, 30.0, 300.0, 3000.0, 30000.0],
+                                      log_every=30.0, max_gap=10.0)
+            return d, radbeeper.backfill(self.image(), args, 0.0, path=path)
+
+        cut, (d, report) = self.in_one_slot(run)
         self.assertGreater(report["rows"], 0)
         self.assertEqual(self.rows_after(d, cut), [])
 
     def test_the_rust_writes_no_row_for_now_or_later(self):
         import tempfile
-        import time
         if not os.path.exists(self.BINARY):
             self.skipTest("no release binary to run")
-        img = os.path.join(tempfile.mkdtemp(), "h.bin")
-        with open(img, "wb") as f:
-            f.write(self.image())
-        cut = (int(time.time()) // 30) * 30
-        d = tempfile.mkdtemp()
-        out = subprocess.run(
-            [self.BINARY, "backfill", "--logs", d, "--image", img,
-             "--serial", "FUTURE1"],
-            capture_output=True, text=True, timeout=120)
+
+        def run():
+            img = os.path.join(tempfile.mkdtemp(), "h.bin")
+            with open(img, "wb") as f:
+                f.write(self.image())
+            d = tempfile.mkdtemp()
+            out = subprocess.run(
+                [self.BINARY, "backfill", "--logs", d, "--image", img,
+                 "--serial", "FUTURE1"],
+                capture_output=True, text=True, timeout=120)
+            return d, out
+
+        cut, (d, out) = self.in_one_slot(run)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertTrue(os.listdir(d), "nothing was backfilled:\n" + out.stdout)
         self.assertEqual(self.rows_after(d, cut), [])
