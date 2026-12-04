@@ -268,6 +268,38 @@ pub struct Counter {
     pub usvh: f64,
     /// (file name, link relative to the page) for every log of this counter.
     pub links: Vec<(String, String)>,
+    /// The row that holds `peak`, with the rows either side. See
+    /// `isolated_peak`.
+    pub peak_row: Option<PeakRow>,
+    /// The last row through, as (when, counts a second), and whether the
+    /// peak row is still waiting for the row after it.
+    prev: Option<(f64, Option<f64>)>,
+    open: bool,
+    /// Per hour, the four sums the scatter is worked out from. See
+    /// `counting`.
+    pub scatter: BTreeMap<i64, Scatter>,
+}
+
+/// The row a counter's highest peak is in, and its neighbours as (when,
+/// counts a second).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PeakRow {
+    pub when: f64,
+    pub counts: i64,
+    pub seconds: f64,
+    pub rate: Option<f64>,
+    pub before: Option<(f64, Option<f64>)>,
+    pub after: Option<(f64, Option<f64>)>,
+}
+
+/// An hour's live half-minute rows, as the sums `counting` needs: how many,
+/// their counts, their seconds, and the sum of counts squared over seconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Scatter {
+    pub rows: i64,
+    pub counts: i64,
+    pub seconds: f64,
+    pub q: f64,
 }
 
 fn raise(slot: &mut Option<f64>, v: Option<f64>) {
@@ -347,7 +379,40 @@ pub fn summarise(directory: &Path, cpm_per_usvh: f64) -> BTreeMap<String, Counte
             c.seconds += seconds;
             c.first = Some(c.first.map_or(when, |f| if when < f { when } else { f }));
             c.last = Some(c.last.map_or(when, |l| if when > l { when } else { l }));
+            // THE ROWS EITHER SIDE OF THE PEAK, kept as they go past: the row
+            // before is held as each new peak is found, and the row after is
+            // the next one through. See `isolated_peak`.
+            let rate = if seconds > 0.0 { Some(counts as f64 / seconds) } else { None };
+            if c.open {
+                if let Some(r) = c.peak_row.as_mut() {
+                    r.after = Some((when, rate));
+                }
+                c.open = false;
+            }
+            if let Some(p) = peak {
+                if c.peak.map(|s| p > s).unwrap_or(true) {
+                    c.peak_row = Some(PeakRow {
+                        when,
+                        counts,
+                        seconds,
+                        rate,
+                        before: c.prev,
+                        after: None,
+                    });
+                    c.open = true;
+                }
+            }
+            c.prev = Some((when, rate));
             raise(&mut c.peak, peak);
+            // HOW THE COUNTS SCATTER, an hour at a time. See `counting`.
+            let live = cells.get(10).map(|s| s == log::SRC_LIVE).unwrap_or(false);
+            if live && (SCATTER_SHORTEST..=SCATTER_LONGEST).contains(&seconds) {
+                let s = c.scatter.entry((when / 3600.0).floor() as i64).or_default();
+                s.rows += 1;
+                s.counts += counts;
+                s.seconds += seconds;
+                s.q += (counts * counts) as f64 / seconds;
+            }
             // An hour is the plot's resolution: eleven days of thirty-second
             // rows is 28,000 points, which is more ink than the page is wide.
             let h = c.hours.entry((when / 3600.0).floor() as i64).or_default();
@@ -583,6 +648,176 @@ pub fn hour_series(c: &Counter) -> Vec<(f64, f64, Option<f64>)> {
         .collect()
 }
 
+// ------------------------------------------------------ the record's shape ---
+
+/// How far clear of the next a peak must stand to be drawn over the top of
+/// the hourly chart rather than set its scale: a decade.
+pub const AXIS_GAP: f64 = 10.0;
+/// The most hours that can be drawn over the top. More than this a decade
+/// clear of the rest is not an hour or two that went wrong, it is the record.
+pub const AXIS_MOST_OVER: usize = 8;
+/// The fewest hourly peaks before any is called clear of the rest: a day of
+/// them. Two hours of record has no "rest".
+pub const AXIS_LEAST_HOURS: usize = 24;
+/// How far apart, in the chart's units, two marks over the top must be for
+/// both to carry their number: "189,720 CPM" is about seventy wide.
+pub const OVER_LABEL_GAP: f64 = 80.0;
+
+/// The largest hourly peak the chart's scale is drawn to, or None.
+///
+/// ONE ROW USED TO SET THE PAPER. The top of the axis was the decade above the
+/// highest value on it, peaks included, so a single half-minute at 189,720
+/// CPM on a counter whose hours peak in the hundreds put two empty decades
+/// over everything else and pressed the month into the foot of the chart.
+/// The record is not wrong to have that row -- it is what the counter logged
+/// -- but the scale is a choice, and it should be the scale of the record
+/// rather than of its worst moment.
+///
+/// SO A PEAK A DECADE CLEAR OF THE NEXT DOES NOT SET IT. The peaks are taken
+/// highest first; wherever one of the top `AXIS_MOST_OVER` stands more than
+/// `AXIS_GAP` times the one below it, it and everything above it are left off
+/// the scale -- and drawn anyway, as a mark on the top edge with its value
+/// (see `svg_plot`), and listed under the chart. A tail that climbs a step at
+/// a time is all kept: only a gap of a decade parts a peak from the rest.
+pub fn axis_peak(peaks: &[f64]) -> Option<f64> {
+    let mut p = peaks.to_vec();
+    p.sort_by(|a, b| b.total_cmp(a));
+    if p.is_empty() {
+        return None;
+    }
+    let mut k = 0;
+    if p.len() >= AXIS_LEAST_HOURS {
+        for i in 0..AXIS_MOST_OVER.min(p.len() - 1) {
+            if p[i] > AXIS_GAP * p[i + 1] {
+                k = i + 1;
+            }
+        }
+    }
+    Some(p[k])
+}
+
+/// (lo, hi) of the hourly chart's log axis, on decades; None if empty.
+///
+/// The foot is the decade under the lowest value on the chart, as it always
+/// was. The top is the decade over the hourly means and the peaks
+/// `axis_peak` keeps: a mean is never left off, because the mean is the
+/// measurement and the peaks are its weather.
+pub fn axis_range(series: &[(f64, f64, Option<f64>)]) -> Option<(f64, f64)> {
+    let means: Vec<f64> = series.iter().map(|s| s.1).filter(|m| *m > 0.0).collect();
+    let peaks: Vec<f64> = series.iter().filter_map(|s| s.2).filter(|p| *p != 0.0).collect();
+    let mut values = means.clone();
+    values.extend(peaks.iter().copied());
+    if values.is_empty() {
+        return None;
+    }
+    let mut top = means;
+    top.extend(axis_peak(&peaks));
+    // min() and max() as Python's: the first of equals.
+    let vmin = values.iter().copied().fold(values[0], |a, b| if b < a { b } else { a });
+    let vmax = top.iter().copied().fold(top[0], |a, b| if b > a { b } else { a });
+    let lo = pow(10.0, vmin.log10().floor());
+    let mut hi = pow(10.0, vmax.log10().ceil());
+    if hi <= lo {
+        hi = lo * 10.0;
+    }
+    Some((lo, hi))
+}
+
+/// [(hour, peak)] for every hourly peak above the top of the chart.
+pub fn over_axis(series: &[(f64, f64, Option<f64>)]) -> Vec<(f64, f64)> {
+    let hi = match axis_range(series) {
+        Some((_, hi)) if series.len() >= 2 => hi,
+        _ => return Vec::new(),
+    };
+    series
+        .iter()
+        .filter_map(|s| s.2.filter(|p| *p != 0.0 && *p > hi).map(|p| (s.0, p)))
+        .collect()
+}
+
+/// A neighbour of the peak row has to be this close to it, in seconds, to be
+/// "the row either side" -- a row on the far side of a gap is not.
+pub const ISOLATED_WITHIN: f64 = 90.0;
+/// And has counted under this fraction of its rate, as its reciprocal.
+pub const ISOLATED_RATIO: f64 = 10.0;
+
+/// (before, after) rates, in counts a second, if the highest peak is one row
+/// standing alone; None otherwise.
+///
+/// THE PEAK CARD IS ONE NUMBER, and a number cannot say whether it was a
+/// minute of something or one row of nothing. So the row that holds it is
+/// looked at with the rows either side: when both are within
+/// `ISOLATED_WITHIN` seconds of it and each counted under a tenth of its
+/// rate, the peak is one row on its own, and the page says so beside it --
+/// and keeps it, because it is what the counter logged. A source carried past
+/// the tube raises the rows around it too; this does not fire for that.
+pub fn isolated_peak(c: &Counter) -> Option<(f64, f64)> {
+    let r = c.peak_row.as_ref()?;
+    let rate = r.rate?;
+    let (bw, br) = r.before?;
+    let (aw, ar) = r.after?;
+    let (br, ar) = (br?, ar?);
+    if (r.when - bw).abs() > ISOLATED_WITHIN || (aw - r.when).abs() > ISOLATED_WITHIN {
+        return None;
+    }
+    if !(ISOLATED_RATIO * br < rate && ISOLATED_RATIO * ar < rate) {
+        return None;
+    }
+    Some((br, ar))
+}
+
+/// The rows the scatter is measured on: live, and a whole half minute long.
+pub const SCATTER_SHORTEST: f64 = 29.0;
+pub const SCATTER_LONGEST: f64 = 31.5;
+/// The fewest such rows an hour needs to be measured at all.
+pub const SCATTER_LEAST_ROWS: i64 = 100;
+/// The fewest measured hours before the page gives a verdict: a day of them.
+pub const SCATTER_LEAST_HOURS: usize = 24;
+/// Under this is Poisson-like. One hour of 120 rows measures the dispersion
+/// to about 0.13, so a tube that is counting honestly comes under it in very
+/// nearly every hour.
+pub const SCATTER_POISSON: f64 = 1.3;
+
+/// How a counter's half-minute counts scatter within the hour: (median
+/// dispersion, hours under `SCATTER_POISSON`, hours measured), or None when
+/// fewer than `SCATTER_LEAST_HOURS` hours could be measured.
+///
+/// A GEIGER TUBE IS A POISSON SOURCE, AND THAT IS A TEST. Counts from a tube
+/// in a steady room scatter by exactly as much as their own number allows --
+/// a variance equal to the mean -- and an hour is short enough for the room
+/// to be steady in. So within each hour the dispersion of the row counts is
+/// worked out, and for an honest tube it is 1. A counter that gives bursts of
+/// counts that are not the room -- a tube breaking down, high voltage that
+/// wanders, noise on its power -- scatters several times more, and no
+/// averaging of its rows makes them a measurement of the room.
+///
+/// PEARSON'S, NOT THE VARIANCE OVER THE MEAN OF THE COUNTS. Rows are not all
+/// one length -- one counter writes thirty-second rows and another
+/// thirty-one -- and scaling them to a common length scales the dispersion
+/// with them. Each row is instead compared with what the hour's rate gives
+/// for its own length: the sum of (N - r s)^2 / (r s), over n - 1, which is 1
+/// for Poisson counts whatever the row lengths are. Expanded, it needs only
+/// the four sums in `Scatter`: (S/C) * Q - C, over n - 1.
+///
+/// LIVE ROWS ONLY, A HALF MINUTE LONG. A short row is the end of a session,
+/// and a flash row is the counter's own memory read back after the fact; the
+/// test is of the counts a reader saw arrive.
+pub fn counting(c: &Counter) -> Option<(f64, usize, usize)> {
+    let mut ds: Vec<f64> = c
+        .scatter
+        .values()
+        .filter(|s| s.rows >= SCATTER_LEAST_ROWS && s.counts > 0)
+        .map(|s| (s.seconds / s.counts as f64 * s.q - s.counts as f64) / (s.rows - 1) as f64)
+        .collect();
+    if ds.len() < SCATTER_LEAST_HOURS {
+        return None;
+    }
+    ds.sort_by(|a, b| a.total_cmp(b));
+    let m = ds.len() / 2;
+    let median = if ds.len() % 2 == 1 { ds[m] } else { (ds[m - 1] + ds[m]) / 2.0 };
+    Some((median, ds.iter().filter(|d| **d < SCATTER_POISSON).count(), ds.len()))
+}
+
 // ------------------------------------------------------------- the charts ---
 
 /// How many midnights apart the dates under a chart are written.
@@ -649,19 +884,12 @@ pub fn svg_plot(series: &[(f64, f64, Option<f64>)]) -> String {
     if series.len() < 2 {
         return String::new();
     }
-    let mut values: Vec<f64> = series.iter().map(|s| s.1).filter(|m| *m > 0.0).collect();
-    values.extend(series.iter().filter_map(|s| s.2).filter(|p| *p != 0.0));
-    if values.is_empty() {
-        return String::new();
-    }
-    // min() and max() as Python's: the first of equals.
-    let vmin = values.iter().copied().fold(values[0], |a, b| if b < a { b } else { a });
-    let vmax = values.iter().copied().fold(values[0], |a, b| if b > a { b } else { a });
-    let lo = pow(10.0, vmin.log10().floor());
-    let mut hi = pow(10.0, vmax.log10().ceil());
-    if hi <= lo {
-        hi = lo * 10.0;
-    }
+    // THE TOP IS THE RECORD'S, NOT ITS WORST HOUR'S: see `axis_peak`. A peak
+    // above it is drawn up to the edge and marked there with its value.
+    let (lo, hi) = match axis_range(series) {
+        Some(r) => r,
+        None => return String::new(),
+    };
     let span_y = hi.log10() - lo.log10();
     let t0 = series[0].0;
     let t1 = series[series.len() - 1].0;
@@ -730,10 +958,49 @@ pub fn svg_plot(series: &[(f64, f64, Option<f64>)]) -> String {
     // x ticks a day apart; label_every says which of them carry a date and a
     // line up the paper, and the rest are a tick on the axis.
     day_marks(&mut out, &midnights(t0, t1), x_of, pad_t, pad_t + ih, height);
-    let peaks: Vec<(f64, Option<f64>)> = series.iter().map(|s| (s.0, s.2)).collect();
+    // min(p, hi), as Python's min: hi only when it is the lesser.
+    let peaks: Vec<(f64, Option<f64>)> =
+        series.iter().map(|s| (s.0, s.2.map(|p| if hi < p { hi } else { p }))).collect();
     let means: Vec<(f64, Option<f64>)> = series.iter().map(|s| (s.0, Some(s.1))).collect();
     out.push(format!("<path class=\"peak\" d=\"{}\"/>", path(&peaks)));
     out.push(format!("<path class=\"mean\" d=\"{}\"/>", path(&means)));
+    // OVER THE TOP, AND SAID SO. The trace runs up to the edge, and the edge
+    // carries a mark and the number the paper had no room for: a peak left
+    // off the scale is not a peak left off the chart.
+    //
+    // ONE NUMBER PER STRETCH OF EDGE. Two hours over the top in one night are
+    // a pixel apart, and two labels a pixel apart are one smudge; so a mark
+    // within OVER_LABEL_GAP of the last labelled one gets its mark and no
+    // number, and the note under the chart lists every one of them.
+    let mut labelled: Option<f64> = None;
+    for (t, p) in over_axis(series) {
+        let x = x_of(t);
+        out.push(format!(
+            "<path class=\"over\" d=\"M{} {}L{} {}L{} {}Z\"/>",
+            f(1, x - 5.0),
+            pad_t + 9,
+            f(1, x),
+            pad_t,
+            f(1, x + 5.0),
+            pad_t + 9
+        ));
+        if labelled.map(|l| x - l < OVER_LABEL_GAP).unwrap_or(false) {
+            continue;
+        }
+        labelled = Some(x);
+        let (class, lx) = if x <= pad_l as f64 + iw as f64 / 2.0 {
+            ("overlab", x + 8.0)
+        } else {
+            ("overlab end", x - 8.0)
+        };
+        out.push(format!(
+            "<text class=\"{}\" x=\"{}\" y=\"{}\">{} CPM</text>",
+            class,
+            f(1, lx),
+            pad_t + 9,
+            commas(p as i64)
+        ));
+    }
     out.push(format!(
         "<text class=\"ycap\" x=\"{}\" y=\"{}\">CPM, log</text>",
         pad_l - 44,
@@ -932,6 +1199,12 @@ const STYLE: &[&str] = &[
      stroke-linejoin:round;stroke-linecap:round}",
     ".plot .peak{fill:none;stroke:var(--raised);stroke-width:.9;\
      stroke-linejoin:round;stroke-linecap:round;opacity:.6}",
+    // A PEAK OVER THE TOP is the warm of the trace it ends, and solid rather
+    // than a hair of it, because it is the one thing on the chart that was
+    // moved to fit.
+    ".plot .over{fill:var(--raised);stroke:none}",
+    ".plot .overlab{fill:var(--raised);text-anchor:start}",
+    ".plot .overlab.end{text-anchor:end}",
     // One colour per tube, shared by its line and its key, so the overlay is
     // read by colour and needs no legend anywhere else. They are the first
     // four of the window's needles.
@@ -963,6 +1236,9 @@ const STYLE: &[&str] = &[
     // notes under its charts too, and with no rule they were set as body
     // text, as loud as the paragraph they are a footnote to.
     ".note{color:var(--dim);font-size:.85rem;max-width:68ch}",
+    // A counter whose counts do not scatter as a tube's do is the one note on
+    // the page that is a warning, and it is set as one.
+    ".note.warn{color:var(--warn)}",
     ".about{background:var(--card);border:1px solid var(--line);\
      border-radius:10px;padding:1.2rem 1.4rem;margin-top:2.6rem}",
     ".about h3{margin:0 0 .4rem;font-size:1.05rem}",
@@ -1252,12 +1528,18 @@ pub fn render_html(
             )
         };
         out.push(card("Mean", &format!("{} CPM", f(1, c.cpm)), &format!("{} uSv/h", f(3, c.usvh))));
+        // THE PEAK KEEPS ITS NUMBER, AND SAYS WHAT IT IS. See `isolated_peak`.
+        let alone = isolated_peak(c);
         out.push(match c.peak {
             None => card("Highest 3s peak", "--", ""),
             Some(p) => card(
                 "Highest 3s peak",
                 &format!("{} CPM", f(0, p)),
-                &format!("{} uSv/h", f(3, p / cpm_per_usvh)),
+                &format!(
+                    "{} uSv/h{}",
+                    f(3, p / cpm_per_usvh),
+                    if alone.is_some() { " \u{b7} one row, alone" } else { "" }
+                ),
             ),
         });
         out.push(card(
@@ -1270,12 +1552,76 @@ pub fn render_html(
             _ => "--".to_string(),
         };
         out.push(card("Covering", &stamp(c.first), &format!("to {}", stamp(c.last))));
+        // DOES IT COUNT LIKE A TUBE? See `counting`. A card, because it is a
+        // property of the counter as much as its mean is, and two counters
+        // side by side are compared card by card.
+        let tube = counting(c);
+        out.push(match tube {
+            None => card(
+                "Counting",
+                "--",
+                &format!("fewer than {} full hours yet", SCATTER_LEAST_HOURS),
+            ),
+            Some((median, under, hours)) => card(
+                "Counting",
+                if median < SCATTER_POISSON { "Poisson-like" } else { "bursty" },
+                &format!(
+                    "dispersion {} \u{b7} {}% of {} hours under {}",
+                    f(2, median),
+                    f(0, 100.0 * under as f64 / hours as f64),
+                    hours,
+                    f(1, SCATTER_POISSON)
+                ),
+            ),
+        });
         if let Some(name) = here {
             out.push(card("Site", &name, ""));
         }
         a!("</div>");
+        if let (Some((before, after)), Some(r)) = (alone, c.peak_row.as_ref()) {
+            a!(
+                "<p class=\"note\">The highest 3-second peak is one row on its \
+                 own: {}, {} counts in {} s, {} a second, where the rows either \
+                 side counted {} and {} a second. Nothing either side of it rose \
+                 with it. It is shown as the counter logged it.</p>",
+                clock::format(r.when, "%Y-%m-%d %H:%M:%S"),
+                commas(r.counts),
+                f(0, r.seconds),
+                f(2, r.rate.unwrap_or(0.0)),
+                f(2, before),
+                f(2, after)
+            );
+        }
+        match tube {
+            Some((median, under, hours)) if median < SCATTER_POISSON => a!(
+                "<p class=\"note\">Within each hour, this counter's half-minute \
+                 counts scatter as much as chance makes a Geiger tube's scatter, \
+                 and no more: a median dispersion of {} over {} hours, where 1 is \
+                 a tube counting a steady room, and {}% of them under {}. It \
+                 counts the way a Geiger tube does.</p>",
+                f(2, median),
+                hours,
+                f(0, 100.0 * under as f64 / hours as f64),
+                f(1, SCATTER_POISSON)
+            ),
+            Some((median, under, hours)) => a!(
+                "<p class=\"note warn\">Within each hour, this counter's \
+                 half-minute counts scatter {} times as much as chance allows a \
+                 Geiger tube: that is the median dispersion over {} hours, where 1 \
+                 is a tube counting a steady room, and only {}% of them come under \
+                 {}. The counts vary far more than a tube's can by chance &mdash; \
+                 look at the tube, its high voltage or its power before reading \
+                 its numbers as the room.</p>",
+                f(1, median),
+                hours,
+                f(0, 100.0 * under as f64 / hours as f64),
+                f(1, SCATTER_POISSON)
+            ),
+            None => {}
+        }
 
-        let chart = svg_plot(&hour_series(c));
+        let series = hour_series(c);
+        let chart = svg_plot(&series);
         if !chart.is_empty() {
             a!("<h2>Counts per minute, by the hour</h2>");
             a!("<div class=\"plotwrap\">{}", chart);
@@ -1286,6 +1632,28 @@ pub fn render_html(
                 highest 3-second peak in the hour</span>\
                 <span>a break in the line is an hour with no recording</span>\
                 </div></div>");
+            let over = over_axis(&series);
+            if !over.is_empty() {
+                let listed: Vec<String> = over
+                    .iter()
+                    .map(|(t, p)| {
+                        format!(
+                            "{} CPM, the highest 3-second peak in the hour from {}",
+                            commas(*p as i64),
+                            when(*t)
+                        )
+                    })
+                    .collect();
+                a!(
+                    "<p class=\"note\">Above the top of the chart, and marked on its \
+                     edge with its value: {}. The scale is drawn to the hourly means \
+                     and to the peaks that are not a decade clear of all the rest, so \
+                     one hour cannot press every other into the foot of the paper. \
+                     Nothing is left out: the rows are in the log as the counter \
+                     wrote them.</p>",
+                    listed.join("; ")
+                );
+            }
         }
 
         a!("<h2>By day</h2>");
@@ -2807,5 +3175,129 @@ mod tests {
         let svg = svg_plot(&series);
         let mean = svg.split("class=\"mean\" d=\"").nth(1).unwrap();
         assert_eq!(mean.split('"').next().unwrap().matches('M').count(), 2);
+    }
+
+    /// Two days of hours peaking in the hundreds, and one hour at 189,720.
+    fn a_month_with_one_bad_row() -> Vec<(f64, f64, Option<f64>)> {
+        (0..48)
+            .map(|h| {
+                let peak = if h == 30 { 189_720.0 } else { 100.0 + (h % 7) as f64 * 40.0 };
+                (h as f64 * 3600.0, 40.0 + (h % 3) as f64, Some(peak))
+            })
+            .collect()
+    }
+
+    /// ONE ROW DOES NOT SET THE PAPER, AND IS NOT HIDDEN EITHER. The scale is
+    /// the decade over the rest of the record, and the row is a mark on the
+    /// top edge with its number, and listed.
+    #[test]
+    fn a_peak_a_decade_clear_of_the_rest_is_drawn_over_the_top() {
+        let series = a_month_with_one_bad_row();
+        let peaks: Vec<f64> = series.iter().filter_map(|s| s.2).collect();
+        assert_eq!(axis_peak(&peaks), Some(340.0));
+        assert_eq!(axis_range(&series), Some((10.0, 1000.0)));
+        assert_eq!(over_axis(&series), vec![(30.0 * 3600.0, 189_720.0)]);
+        let svg = svg_plot(&series);
+        assert!(svg.contains("class=\"over\""), "no mark on the edge");
+        assert!(svg.contains(">189,720 CPM</text>"), "no number on the mark");
+        assert!(!svg.contains(">10,000<"), "the scale went up to the bad row");
+        // The trace is drawn up to the edge, not off the top of the paper.
+        let peak = svg.split("class=\"peak\" d=\"").nth(1).unwrap().split('"').next().unwrap();
+        assert!(!peak.contains(" -"), "the peak trace left the paper: {}", peak);
+    }
+
+    /// A TAIL IS KEPT; ONLY A GAP PARTS A PEAK FROM THE REST. Peaks that climb
+    /// a step at a time are all the record, and a record too short to have a
+    /// "rest" has nothing taken off it at all.
+    #[test]
+    fn a_climbing_tail_and_a_short_record_keep_every_peak() {
+        let tail: Vec<f64> = (0..40).map(|i| 50.0 * 1.5f64.powi(i % 12)).collect();
+        let top = tail.iter().copied().fold(0.0, f64::max);
+        assert_eq!(axis_peak(&tail), Some(top));
+        let short: Vec<f64> = (0..10).map(|i| if i == 3 { 1e6 } else { 100.0 }).collect();
+        assert_eq!(axis_peak(&short), Some(1e6));
+        // Nine hours a decade clear of the rest are more than an hour or two
+        // gone wrong; the eighth gap is the last one looked at.
+        let mut many: Vec<f64> = vec![100.0; 30];
+        many.extend(vec![1e5; 9]);
+        assert_eq!(axis_peak(&many), Some(1e5));
+        assert_eq!(axis_peak(&[]), None);
+    }
+
+    fn peak_row(rate: f64, before: f64, after: f64, apart: f64) -> Counter {
+        Counter {
+            peak: Some(189_720.0),
+            peak_row: Some(PeakRow {
+                when: 1000.0,
+                counts: (rate * 31.0) as i64,
+                seconds: 31.0,
+                rate: Some(rate),
+                before: Some((1000.0 - apart, Some(before))),
+                after: Some((1000.0 + apart, Some(after))),
+            }),
+            ..Counter::default()
+        }
+    }
+
+    /// One row on its own is called one row on its own; a burst that the rows
+    /// around it share, or a neighbour across a gap, is not.
+    #[test]
+    fn a_peak_is_isolated_only_when_the_rows_either_side_stayed_down() {
+        assert_eq!(isolated_peak(&peak_row(306.677, 0.367, 0.8, 30.0)), Some((0.367, 0.8)));
+        assert_eq!(isolated_peak(&peak_row(306.677, 0.367, 40.0, 30.0)), None, "the row after rose");
+        assert_eq!(isolated_peak(&peak_row(306.677, 0.367, 0.8, 600.0)), None, "across a gap");
+        assert_eq!(isolated_peak(&Counter::default()), None);
+    }
+
+    /// Counts drawn from a Poisson source, a row of thirty-one seconds at a
+    /// time, by Knuth's method off a fixed LCG: no crate, the same every run.
+    fn hour_of(rate: f64, rows: usize, burst: impl Fn(usize) -> i64, seed: &mut u64) -> Scatter {
+        let mut s = Scatter::default();
+        let l = (-rate * 31.0).exp();
+        for i in 0..rows {
+            let (mut k, mut p) = (0i64, 1.0f64);
+            loop {
+                *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                p *= ((*seed >> 11) as f64) / (1u64 << 53) as f64;
+                if p <= l {
+                    break;
+                }
+                k += 1;
+            }
+            let n = k + burst(i);
+            s.rows += 1;
+            s.counts += n;
+            s.seconds += 31.0;
+            s.q += (n * n) as f64 / 31.0;
+        }
+        s
+    }
+
+    /// A TUBE COUNTS LIKE A TUBE, AND A NOISY ONE DOES NOT. Poisson counts in
+    /// rows of thirty-one seconds -- the length one real counter writes --
+    /// come out near 1, which scaling them to thirty would not; the same with
+    /// bursts thrown in every few rows comes out several times that.
+    #[test]
+    fn the_scatter_tells_a_tube_from_a_noisy_one() {
+        let mut seed = 7u64;
+        let mut honest = Counter::default();
+        let mut noisy = Counter::default();
+        for h in 0..30 {
+            honest.scatter.insert(h, hour_of(0.23, 116, |_| 0, &mut seed));
+            noisy.scatter.insert(h, hour_of(0.23, 116, |i| if i % 5 == 0 { 25 } else { 0 }, &mut seed));
+        }
+        let (d, under, hours) = counting(&honest).unwrap();
+        assert!((0.8..1.2).contains(&d), "an honest tube came out at {}", d);
+        assert_eq!(hours, 30);
+        assert!(under >= 27, "only {} of 30 honest hours under 1.3", under);
+        let (d, under, _) = counting(&noisy).unwrap();
+        assert!(d > 3.0, "a noisy tube came out at {}", d);
+        assert_eq!(under, 0);
+        // Hours too thin to measure, and there is no verdict.
+        let mut thin = Counter::default();
+        for h in 0..30 {
+            thin.scatter.insert(h, hour_of(0.23, 99, |_| 0, &mut seed));
+        }
+        assert_eq!(counting(&thin), None);
     }
 }

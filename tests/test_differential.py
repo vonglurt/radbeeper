@@ -20,6 +20,7 @@ run on a machine with no network and nothing installed, which is the whole
 reason the Python exists.
 """
 import contextlib
+import math
 import os
 import subprocess
 import sys
@@ -1302,6 +1303,71 @@ class TestTheTwoExportsWriteTheSamePages(unittest.TestCase):
                            "no" if seq == 2 else "yes", "ab" * 32, counts))
         with open(os.path.join(d, "random-Z9.tsv"), "w") as f:
             f.write("#seq\ttime\tseconds\trate\tbits\tflat\thex\tcounts\n")
+
+    def test_a_lone_spike_and_a_counter_that_does_not_count_like_a_tube(self):
+        """The chart's scale, the lone-peak note and the scatter, both ways.
+
+        Two counters a day and a bit long: one that counts like a tube, in
+        thirty-one-second rows, with one row of 9,507 counts in the middle of
+        it; and one in thirty-second rows with bursts every few rows. Every
+        number the three new things print -- the axis, the mark over the top,
+        the dispersion and its share of hours -- is in this page, and the two
+        programs have to print each of them the same.
+        """
+        import random
+        import time as _time
+        d = self.tempdir()
+        saved = os.environ.get("TZ")
+        os.environ["TZ"] = self.TZ
+        _time.tzset()
+        try:
+            rng = random.Random(11)
+
+            def poisson(mean):
+                limit, k, prod = math.exp(-mean), 0, rng.random()
+                while prod > limit:
+                    k += 1
+                    prod *= rng.random()
+                return k
+
+            t0 = 1793800000.0
+            head = radbeeper.log_header((3, 30, 300, 3000)) + "\n"
+            for serial, length, burst in (("Q1", 31.0, False),
+                                          ("B2", 30.0, True)):
+                with open(os.path.join(d, "cpm-%s-2026-11.tsv" % serial),
+                          "w") as f:
+                    f.write(head)
+                    for i in range(30 * 116):
+                        when = t0 + i * length
+                        n = poisson(0.23 * length)
+                        if burst and i % 5 == 0:
+                            n += 25
+                        peak = 60.0 + 20.0 * (n % 7)
+                        if serial == "Q1" and i == 2000:
+                            n, peak = 9507, 189720.0
+                        f.write(radbeeper.log_row(
+                            when, n / length, n, length, [None] * 4,
+                            [peak, None, None, None], radbeeper.SRC_LIVE,
+                            "") + "\n")
+        finally:
+            if saved is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = saved
+            _time.tzset()
+        results = self.run_both(d)
+        self.same_files(results, ["index.html"])
+        with open(os.path.join(results[0][0], "index.html"),
+                  encoding="utf-8") as f:
+            page = f.read()
+        quiet = page.split("<h2>Counter Q1</h2>")[1]
+        noisy = page.split("<h2>Counter B2</h2>")[1].split("<h2>Counter Q1")[0]
+        self.assertIn("one row, alone", quiet)
+        self.assertIn(">189,720 CPM</text>", quiet)
+        self.assertIn("Above the top of the chart", quiet)
+        self.assertIn("Poisson-like", quiet)
+        self.assertIn('<p class="note warn">', noisy)
+        self.assertNotIn("one row, alone", noisy)
 
     def test_the_repositorys_own_logs(self):
         logs = os.path.join(ROOT, "logs")

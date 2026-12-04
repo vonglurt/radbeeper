@@ -393,6 +393,24 @@ rebuilds the pages and GitHub Pages serves them.
    tube, a cable or a pass-through.
 4. Then a section per counter (its mean, highest peak, rows and coverage), and,
    below this picture, the table by day and the newest rows.
+5. **Counting**: whether the counter's half-minute counts scatter the way a
+   Geiger tube's must. Within each hour of live rows the page works out the
+   dispersion -- Pearson's, so rows of thirty and thirty-one seconds are
+   compared fairly -- and gives the median over every hour it could measure.
+   An honest tube comes out at 1 (here, F7F4CA7F05C2EA: 0.99, 98% of its
+   hours under 1.3) and is called *Poisson-like*; a tube giving counts that
+   are not the room comes out well above it (F48824B8207F7E: 2.49, 4% of its
+   hours) and is called *bursty*, with a note in the warning colour to look at
+   the tube, its high voltage or its power.
+6. **A peak that is one row says so.** When the highest 3-second peak sits in
+   one row whose neighbours, each within ninety seconds, counted under a tenth
+   of its rate, the card adds *one row, alone* and a note gives the row and
+   both neighbours. The number is kept: it is what the counter logged.
+7. **The hourly chart's scale is the record's, not its worst hour's.** A peak
+   a decade clear of every one below it (looked for among the top eight, once
+   there is a day of hours) does not set the axis. It is drawn up to the top
+   edge, marked there with its value, and listed under the chart. The means
+   always set the scale.
 
 ![the random audit page](features/14-random-page.png)
 
