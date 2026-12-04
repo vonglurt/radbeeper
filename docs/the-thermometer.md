@@ -75,7 +75,31 @@ answered `00 00 01 AA` seven times: no degrees, no tenths, and the sign set,
 which decodes as minus nought. Each came between two readings of 26 °C. It
 was logged as `-0.0` until it was noticed on 16 November; it is now treated
 the same way as 85.0. Those seven rows are still in that counter's
-temperature log for the day.
+temperature log for the day. So are the rest of them: the service on
+saskatchewan ran the older program until it was restarted on 18 November,
+and that counter's log has 17 rows of `-0.0` on 16 November and 43 on the
+17th, all between readings of 26 to 27 °C. None since.
+
+And a third, which is why the list stops growing. The Re 4.26 answered
+`-0.1` on 22 November, 29 November and 4 December, once each, every time
+between two readings of 25.7 to 26.6 °C half a minute either side. Minus a
+tenth cannot join the list as minus nought did: it is a real temperature in an
+unheated room in winter. So the program no longer tries to say what a
+thermometer's "nothing" looks like. It asks what a thermometer can do. The
+sensor is inside the case and follows the room over minutes, so a reading
+within a degree of the last one logged, plus a degree for every minute
+between them, is logged as it comes. One that is not is held, and the
+question is put again two seconds later. If the second answer agrees with it
+to half a degree, the change was real (a counter carried in from a cold car)
+and it is logged, two seconds late. If not, the held one is dropped. The
+first reading after a plug-in is confirmed the same way, since there is
+nothing logged yet to judge it against. A change is never refused, only
+confirmed, and a one-off answer is never logged. See `counter::Steady`.
+
+Apart from those, the two thermometers agree: in the second half of November,
+39,999 readings taken within a minute of each other, the Re 4.26 read 0.3 °C
+above the +V4 Re 4.83 at the median, and 98 % of the pairs were within
+−0.6 to +0.8 °C of each other.
 
 The +V4 Re 4.83 answered 85.0 once on 15 November. Asked again on 16 November
 it gave 25.7 °C, idle and mid-stream, every time.

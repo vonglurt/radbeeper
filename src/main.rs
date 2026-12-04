@@ -1649,6 +1649,33 @@ const TEMP_WAIT_MS: u64 = 700;
 /// How many questions in a row may go unanswered before a tube is left alone.
 const TEMP_MISSES: u32 = 3;
 
+/// A temperature answer put to `Steady`: the reading to send on, or None
+/// with the next question brought forward to TEMP_AGAIN -- the same few
+/// quick re-asks a "not read yet" gets, and then the ordinary spacing.
+/// The reader hears answers in two places, on time and late, and both come
+/// through here so the two cannot come to judge differently.
+fn judge_temp(
+    steady: &mut counter::Steady,
+    now: f64,
+    celsius: f64,
+    waits: &mut u32,
+    ask_at: &mut f64,
+) -> Option<f64> {
+    match steady.judge(now, celsius) {
+        counter::TempVerdict::Log(c) => {
+            *waits = 0;
+            Some(c)
+        }
+        counter::TempVerdict::AskAgain => {
+            *waits += 1;
+            if *waits <= 5 {
+                *ask_at = now + TEMP_AGAIN;
+            }
+            None
+        }
+    }
+}
+
 struct Bank {
     /// One slot per counter ever seen, `None` once it has gone quiet -- which
     /// drops its `Counter` and with it the file descriptor and the flock, so
@@ -1758,6 +1785,9 @@ impl Bank {
             let mut marked = true;
             let mut seen = 0u32;
             let mut owed: Option<f64> = None;
+            // A reading is logged when it hangs together with the last one,
+            // or when the counter says it again. See `counter::Steady`.
+            let mut steady = counter::Steady::new();
             loop {
                 let Some(raw) = c.next_raw(Duration::from_millis(2500)) else { break };
                 if raw & counter::STREAM_FLAG == 0 {
@@ -1771,9 +1801,12 @@ impl Bank {
                         match c.late_answer(raw) {
                             counter::TempAnswer::Degrees(celsius) => {
                                 misses = 0;
-                                waits = 0;
-                                if tx.send(Tube::Temp { who, when: now, celsius }).is_err() {
-                                    return;
+                                if let Some(celsius) =
+                                    judge_temp(&mut steady, now, celsius, &mut waits, &mut ask_at)
+                                {
+                                    if tx.send(Tube::Temp { who, when: now, celsius }).is_err() {
+                                        return;
+                                    }
                                 }
                             }
                             counter::TempAnswer::NotYet => {
@@ -1822,9 +1855,12 @@ impl Bank {
                 match got.answer {
                     counter::TempAnswer::Degrees(celsius) => {
                         misses = 0;
-                        waits = 0;
-                        if tx.send(Tube::Temp { who, when: now, celsius }).is_err() {
-                            return;
+                        if let Some(celsius) =
+                            judge_temp(&mut steady, now, celsius, &mut waits, &mut ask_at)
+                        {
+                            if tx.send(Tube::Temp { who, when: now, celsius }).is_err() {
+                                return;
+                            }
                         }
                     }
                     // Not read yet: ask again in a moment, a few times, and

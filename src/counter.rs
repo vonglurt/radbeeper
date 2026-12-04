@@ -173,6 +173,83 @@ pub fn decode_temp(r: &[u8]) -> TempAnswer {
     TempAnswer::Degrees(if r[2] != 0 { -v } else { v })
 }
 
+/// How far a counter's thermometer can honestly move between two readings:
+/// this much at once...
+pub const TEMP_STEP: f64 = 1.0;
+/// ...and this much more for every second between them (a degree a minute).
+pub const TEMP_RATE: f64 = 1.0 / 60.0;
+/// How close two answers have to be to confirm each other.
+pub const TEMP_AGREE: f64 = 0.5;
+/// How soon a second answer has to come to confirm the first.
+pub const TEMP_CONFIRM_WITHIN: f64 = 30.0;
+
+/// What to do with a reading: log it, or ask again before believing it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TempVerdict {
+    Log(f64),
+    AskAgain,
+}
+
+/// A thermometer's readings, believed when they hang together.
+///
+/// A SPECIAL CASE A FIRMWARE AT A TIME DOES NOT END. 85.0 was the first;
+/// minus nought, from the +V4 Re 4.83, was the second (`decode_temp`); and
+/// the Re 4.26 then answered -0.1 three times between 22 November and
+/// 4 December, each time between two readings of 25 or 26 C. Minus a tenth
+/// is a real temperature in an unheated room in winter, so it cannot simply
+/// join the list, and whatever the next firmware's nothing looks like is not
+/// on the list yet either.
+///
+/// SO THE TEST IS WHAT A THERMOMETER CAN DO, NOT WHAT A GLITCH LOOKS LIKE.
+/// The sensor sits inside the counter's case: it follows the room over
+/// minutes, and twenty-six degrees in half a minute is not something it can
+/// do. A reading within `TEMP_STEP` plus `TEMP_RATE` a second of the last one
+/// logged is logged. One that is not is held, and the counter asked again a
+/// moment later: if the second answer agrees with the first, the change was
+/// real -- a counter carried in from the car -- and it is logged, two
+/// seconds late. If it does not, the held one was the thermometer having
+/// nothing to give, and it is dropped. A change is never refused, only
+/// confirmed; a glitch is never logged, only asked about.
+///
+/// THE FIRST READING IS CONFIRMED TOO. With nothing logged yet there is
+/// nothing to judge it against, and the first answer after a plug-in is the
+/// one most likely to be the thermometer's default: so the first two have
+/// to agree before either is written.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Steady {
+    last: Option<(f64, f64)>,
+    held: Option<(f64, f64)>,
+}
+
+impl Steady {
+    pub fn new() -> Steady {
+        Steady::default()
+    }
+
+    /// Judge `celsius`, answered at `when` (seconds).
+    pub fn judge(&mut self, when: f64, celsius: f64) -> TempVerdict {
+        if let Some((t, v)) = self.last {
+            let room = TEMP_STEP + TEMP_RATE * (when - t).max(0.0);
+            if (celsius - v).abs() <= room {
+                return self.take(when, celsius);
+            }
+        }
+        if let Some((t, v)) = self.held {
+            if when - t <= TEMP_CONFIRM_WITHIN && (celsius - v).abs() <= TEMP_AGREE {
+                return self.take(when, celsius);
+            }
+        }
+        self.held = Some((when, celsius));
+        TempVerdict::AskAgain
+    }
+
+    fn take(&mut self, when: f64, celsius: f64) -> TempVerdict {
+        self.last = Some((when, celsius));
+        self.held = None;
+        TempVerdict::Log(celsius)
+    }
+}
+
 impl Counter {
     fn ask(&self, cmd: &[u8], want: usize) -> Vec<u8> {
         self.port.flush_input();
@@ -720,6 +797,61 @@ mod tests {
         // Nought itself is a temperature, and so is a tenth below it.
         assert_eq!(decode_temp(&[0x00, 0x00, 0x00, 0xAA]), TempAnswer::Degrees(0.0));
         assert_eq!(decode_temp(&[0x00, 0x01, 0x01, 0xAA]), TempAnswer::Degrees(-0.1));
+    }
+
+    #[test]
+    fn a_lone_minus_a_tenth_between_two_rooms_is_asked_about_and_dropped() {
+        // The Re 4.26 on 22 November: 26.6, -0.1, 26.6, half a minute apart.
+        let mut s = Steady::new();
+        assert_eq!(s.judge(0.0, 26.6), TempVerdict::AskAgain, "the first is confirmed");
+        assert_eq!(s.judge(2.0, 26.6), TempVerdict::Log(26.6));
+        assert_eq!(s.judge(32.0, 26.6), TempVerdict::Log(26.6));
+        assert_eq!(s.judge(62.0, -0.1), TempVerdict::AskAgain);
+        // Asked again two seconds later, it is the room again: the -0.1 goes.
+        assert_eq!(s.judge(64.0, 26.6), TempVerdict::Log(26.6));
+        assert_eq!(s.judge(94.0, 26.5), TempVerdict::Log(26.5));
+    }
+
+    #[test]
+    fn a_real_change_is_confirmed_not_refused() {
+        // Carried out to a cold garage: the first far reading is held, the
+        // second agrees with it, and from there the readings are the garage.
+        let mut s = Steady::new();
+        s.judge(0.0, 21.0);
+        assert_eq!(s.judge(2.0, 21.0), TempVerdict::Log(21.0));
+        assert_eq!(s.judge(32.0, 14.0), TempVerdict::AskAgain);
+        assert_eq!(s.judge(34.0, 13.9), TempVerdict::Log(13.9));
+        assert_eq!(s.judge(64.0, 13.2), TempVerdict::Log(13.2));
+        // And minus a tenth, reached slowly, is a reading like any other.
+        let mut cold = Steady::new();
+        cold.judge(0.0, 0.3);
+        assert_eq!(cold.judge(2.0, 0.3), TempVerdict::Log(0.3));
+        assert_eq!(cold.judge(32.0, 0.1), TempVerdict::Log(0.1));
+        assert_eq!(cold.judge(62.0, -0.1), TempVerdict::Log(-0.1));
+    }
+
+    #[test]
+    fn a_slow_drift_is_logged_at_once_and_a_long_silence_widens_the_room() {
+        let mut s = Steady::new();
+        s.judge(0.0, 20.0);
+        s.judge(2.0, 20.0);
+        // A degree and a half in half a minute is inside a degree plus a
+        // degree a minute.
+        assert_eq!(s.judge(32.0, 21.4), TempVerdict::Log(21.4));
+        // Ten minutes unasked: eleven degrees of room either way.
+        assert_eq!(s.judge(632.0, 30.0), TempVerdict::Log(30.0));
+    }
+
+    #[test]
+    fn a_first_answer_that_is_never_repeated_is_never_logged() {
+        let mut s = Steady::new();
+        assert_eq!(s.judge(0.0, 85.5), TempVerdict::AskAgain);
+        assert_eq!(s.judge(2.0, 26.1), TempVerdict::AskAgain, "two that disagree: neither");
+        assert_eq!(s.judge(4.0, 26.1), TempVerdict::Log(26.1));
+        // A confirmation that comes too late confirms nothing.
+        let mut late = Steady::new();
+        late.judge(0.0, 26.1);
+        assert_eq!(late.judge(31.0, 26.1), TempVerdict::AskAgain);
     }
 
     #[test]
