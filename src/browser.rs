@@ -360,10 +360,19 @@ const FRAMES_CSS: &[&str] = &[
      margin:0 0 .8rem;font-size:.88rem}",
     ".rb-facts dt{color:var(--dim)}",
     ".rb-facts dd{margin:0;overflow-wrap:anywhere;font-family:ui-monospace,monospace}",
-    ".rb-tabs{display:flex;gap:.4rem;margin:.2rem 0 .6rem}",
+    ".rb-tabs{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem;margin:.2rem 0 .6rem}",
     ".rb-tab{padding:.3rem .7rem;border:1px solid var(--line);border-radius:.3rem;\
      background:none;color:var(--dim);font:inherit;font-size:.85rem;cursor:pointer}",
     ".rb-tab.on{color:var(--fg);border-color:var(--accent)}",
+    // The scale chips: one group per choice, set apart from the tabs, and
+    // smaller than them -- they change how the chart is drawn, not what it
+    // is a chart of.
+    ".rb-scales{display:inline-flex;margin-left:.6rem}",
+    ".rb-scale{padding:.15rem .5rem;border:1px solid var(--line);background:none;\
+     color:var(--dim);font:inherit;font-size:.75rem;cursor:pointer;margin-left:-1px}",
+    ".rb-scale:first-child{border-radius:.3rem 0 0 .3rem;margin-left:0}",
+    ".rb-scale:last-child{border-radius:0 .3rem .3rem 0}",
+    ".rb-scale.on{color:var(--fg);border-color:var(--accent);position:relative}",
     ".rb-canvas{display:block;width:100%;height:170px;touch-action:none}",
     ".rb-caption{margin:.3rem 0 .8rem;font-size:.82rem}",
     ".rb-digits{overflow-x:auto;padding:.6rem;border:1px solid var(--line);\
@@ -410,6 +419,21 @@ mod tests {
         let table = html.find("<table class=\"rb-table\"").unwrap();
         assert!(table > host, "the fallback table is inside the browser host");
         assert!(html.trim_end().ends_with("</html>"));
+    }
+
+    /// The scale controls arrive with the page: the script that draws them
+    /// and the style that makes them look like controls, together. One
+    /// without the other is a row of unstyled buttons or a style for none.
+    #[test]
+    fn the_page_carries_the_scale_controls() {
+        let (dir, _) = corpus("scales");
+        let out = dir.join("frames.html");
+        let pages = write_pages(&dir, &out, "the report", 2 * 1024 * 1024, None).unwrap();
+        let html = fs::read_to_string(&pages[0].path).unwrap();
+        for needle in [".rb-scale{", ".rb-scales{", "function yTop(", "function logSlope(",
+                       "Shift+wheel to zoom counts"] {
+            assert!(html.contains(needle), "the page has no {}", needle);
+        }
     }
 
     /// A page written somewhere else still points at the frames.
