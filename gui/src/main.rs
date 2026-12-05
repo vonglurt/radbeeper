@@ -80,6 +80,10 @@ const STRIP_COLS: usize = 240;
 /// now rises the instant something exceeds it and sinks over half a minute,
 /// which is long enough that ordinary Poisson lumpiness does not move it at
 /// all.
+///
+/// It sinks in proportion now, and it is held by the window rather than
+/// the feed, because which top is held is a choice made with a key: see
+/// `ScaleMode` and `sink`.
 const PEAK_TAU: f64 = 30.0;
 
 /// How tall each band of the instrument panel is inside the one canvas.
@@ -1107,6 +1111,7 @@ fn main() -> iced::Result {
     let mut renderer: Option<String> = None;
     let mut shot: Option<std::path::PathBuf> = None;
     let mut shot_after = SHOT_AFTER;
+    let mut start = Scale::new(ScaleMode::Hold, Mapping::Linear, Ink::Loudest);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -1140,6 +1145,21 @@ fn main() -> iced::Result {
             "--shot" => {
                 shot = args.next().map(std::path::PathBuf::from);
             }
+            // HOW THE WINDOW STARTS, AS THE KEYS WOULD LEAVE IT. A picture
+            // taken with `--shot` cannot be given a key, and somebody who
+            // always wants the robust top should not have to press `s` twice
+            // every morning.
+            "--scale" => {
+                if let Some(m) = args.next().as_deref().and_then(ScaleMode::parse) {
+                    start.mode = m;
+                }
+            }
+            "--symlog" => start.mapping = Mapping::Symlog,
+            "--ink" => match args.next().as_deref() {
+                Some("capped") => start.ink = Ink::Capped,
+                Some("loudest") => start.ink = Ink::Loudest,
+                _ => {}
+            },
             "--shot-after" => {
                 if let Some(s) = args.next().and_then(|s| s.parse::<f64>().ok()) {
                     shot_after = s.clamp(0.0, 86400.0);
@@ -1158,6 +1178,10 @@ fn main() -> iced::Result {
                 println!("                temp, with commas between; a name alone is that");
                 println!("                paper open, and NAME:tile is it tucked into the");
                 println!("                dial band (days,months:tile,temp)");
+                println!("  --scale MODE  the counts' scale: hold (the default), robust,");
+                println!("                bands, fit or lock");
+                println!("  --symlog      the counts' bars on a symlog height, not linear");
+                println!("  --ink HOW     the drum's ink: loudest (the default) or capped");
                 println!("  --shot FILE   save the window's own picture as a PNG, and exit");
                 println!("  --shot-after SECONDS");
                 println!("                how long to wait before taking it (20)");
@@ -1165,7 +1189,9 @@ fn main() -> iced::Result {
                 println!("Keys: q closes the window; d, m and t open the day paper, the");
                 println!("month paper and the temperature drum, and tuck them back into");
                 println!("the dial band. A click on a tile, a paper or a thermometer");
-                println!("does the same.");
+                println!("does the same. s turns the counts' scale through hold, robust,");
+                println!("bands, fit and lock; l turns their bars between linear and");
+                println!("symlog; i turns the drum's ink between the loudest and capped.");
                 println!();
                 println!("It opens no serial port. Start `radbeeper service` first, or");
                 println!("`radbeeper watch`, and this attaches to whichever is serving.");
@@ -1175,6 +1201,7 @@ fn main() -> iced::Result {
         }
     }
     let _ = SKIN.set(Skin::detect());
+    let _ = START_SCALE.set(start);
     if let Some(file) = shot {
         let _ = SHOT.set((file, shot_after));
     }
@@ -1229,6 +1256,439 @@ fn platform_window() -> iced::window::settings::PlatformSpecific {
 fn platform_window() -> iced::window::settings::PlatformSpecific {
     Default::default()
 }
+
+// ------------------------------------------------------------------- scale ---
+
+/// How the cascade's top is chosen: `s` turns through these, and the strip
+/// says which it is in, in its own top-left corner.
+///
+/// THE STRIP HAD ONE ANSWER, AND IT WAS RIGHT FOR A ROOM. The held top --
+/// up at once, down over half a minute -- stopped the strip breathing, and
+/// at background it is still the best of these. But one row a counter
+/// should not have written undid it: on 18 November one tube logged 306
+/// counts a second for one half minute between rows of under one, and a
+/// held top that has risen to a spike like that draws everything else as a
+/// line of pixels along the floor for the minutes it takes to sink back --
+/// minutes in which the strip says nothing at all about the room. A scale
+/// that answers every question the same way answers that one badly.
+///
+/// SO THERE ARE FIVE, AND NONE OF THEM MOVES BY ITSELF. Which one is drawn
+/// is somebody's choice, made with a key and printed on the strip; the
+/// strip never swaps one for another because of what it is showing. That
+/// is the rule the dial's fixed scale was made under (see DIAL_FLOOR), and
+/// it holds here: a chart whose way of drawing changes when its data does
+/// has to be read twice.
+///
+/// - HOLD, the default and the old behaviour: the top is the tallest bar,
+///   up at once, sinking with PEAK_TAU -- now in proportion, so a fall from
+///   a thousand to ten takes as long as one from ten to a tenth.
+/// - ROBUST: the top leaves out up to four bars that stand far over the
+///   rest, with room over what is left, held the same way: see
+///   ROBUST_LEFT_OUT and ROBUST_FAR. A bar that is taller is drawn to the top
+///   with a caret on it and its value said over it, so a spike is SEEN and
+///   does not take the strip with it.
+/// - BANDS: the robust top, rounded up to the next of the dial's marks --
+///   30, 300, 3000 CPM, and the decades past them -- so the strip's top and
+///   the dial's ticks are the same numbers.
+/// - FIT: the tallest bar now, held not at all. For a quick look at what
+///   the strip holds this second, knowing it will jump.
+/// - LOCK: the top as it was when the key was pressed, until it is pressed
+///   again. For holding two stretches to one scale while they pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScaleMode {
+    Hold,
+    Robust,
+    Bands,
+    Fit,
+    Lock,
+}
+
+impl ScaleMode {
+    /// The one after this, round to the first again.
+    fn next(self) -> ScaleMode {
+        match self {
+            ScaleMode::Hold => ScaleMode::Robust,
+            ScaleMode::Robust => ScaleMode::Bands,
+            ScaleMode::Bands => ScaleMode::Fit,
+            ScaleMode::Fit => ScaleMode::Lock,
+            ScaleMode::Lock => ScaleMode::Hold,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            ScaleMode::Hold => "hold",
+            ScaleMode::Robust => "robust",
+            ScaleMode::Bands => "bands",
+            ScaleMode::Fit => "fit",
+            ScaleMode::Lock => "lock",
+        }
+    }
+
+    /// The mode a word names, for `--scale`.
+    fn parse(word: &str) -> Option<ScaleMode> {
+        let mut m = ScaleMode::Hold;
+        for _ in 0..5 {
+            if m.name() == word.trim().to_ascii_lowercase() {
+                return Some(m);
+            }
+            m = m.next();
+        }
+        None
+    }
+}
+
+/// How a bar's value becomes its height: `l` turns between the two.
+///
+/// LINEAR IS THE TRUTH ABOUT PROPORTION and the default: a bar twice as
+/// tall counted twice as much. SYMLOG is the truth about a strip that has
+/// to hold a quiet second and a spike at once. A plain logarithm cannot --
+/// it has nowhere to put a second that counted nothing, and at background
+/// most of the finest tier's seconds count nothing or one. So the mapping
+/// is asinh(v / knee): straight through nought, as linear as linear up to
+/// the knee, and logarithmic above it. The knee is the room's own rate
+/// (see `knee_of`), so background sits on the bend and every decade over
+/// it has the same height.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mapping {
+    Linear,
+    Symlog,
+}
+
+impl Mapping {
+    fn name(self) -> &'static str {
+        match self {
+            Mapping::Linear => "lin",
+            Mapping::Symlog => "symlog",
+        }
+    }
+}
+
+/// How the drum's ink is scaled: `i` turns between the two. See
+/// `drum::capped`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ink {
+    /// To the loudest thing on the paper, as it always was.
+    Loudest,
+    /// To a fixed multiple of the luck line, saturating over it.
+    Capped,
+}
+
+/// The lowest the strip's top goes: one count a second.
+///
+/// UNDER IT THE STRIP WOULD DRAW FRACTIONS OF A COUNT as if they were
+/// something. The finest tier is whole counts in whole seconds, so a strip
+/// whose tallest bar is under one has nothing in its finest tier at all,
+/// and scaling the coarse tiers' means up to fill the height would draw
+/// the luck of a quiet minute as a landscape. It is what the cascade's
+/// `peak.max(1.0)` always was.
+const SCALE_FLOOR: f64 = 1.0;
+
+/// How many of the tallest bars the robust top leaves out, and the room
+/// left over the one it is taken from.
+///
+/// FOUR BARS, COUNTED, AND NOT A SHARE OF THEM. A burst of a few seconds
+/// -- the one it was made for, on 18 November, was three -- is four bars
+/// at most wherever it has got to on the strip, since every tier holds a
+/// stretch of time once; a source carried past the tube for longer fills
+/// five or more, and sets the top. It was a percentile for an afternoon,
+/// the 99.5th and then the 98th, and both were the wrong question twice
+/// over: the first burst it was shown fell across two of the counter's
+/// beats, so leaving out the tallest bar left the second to set the top;
+/// and a strip three minutes old has sixty bars filled and not 240, so a
+/// fiftieth of it was one bar again.
+///
+/// A strip with too few bars to leave four out of and still have a
+/// question -- the first seconds after the window opens -- is drawn to its
+/// tallest, as the hold would draw it.
+///
+/// AND ONLY BARS FAR OVER THE REST. Out of the four, a bar is left out only
+/// if it stands more than ROBUST_FAR times the fifth tallest; the tallest
+/// that does not is the one the top is taken from. Leaving out the four
+/// tallest whatever they were clipped the room itself: at twenty counts a
+/// minute most one-second bars are nought or one, the fifth tallest is one,
+/// and every second that counted two or three -- luck, and a dozen of them
+/// on a strip -- came out with a caret on it and "over" beside the burst,
+/// as if the room had four bursts in it. A burst is a hundred times the
+/// rest, not twice.
+///
+/// The headroom is so the tallest bar that is not a burst stands a little
+/// under the top rather than touching it, which would read as clipped.
+const ROBUST_LEFT_OUT: usize = 4;
+const ROBUST_FAR: f64 = 4.0;
+const ROBUST_HEADROOM: f64 = 1.25;
+
+/// How far over where it is going a held top may be and still be called
+/// settled. Five per cent is less than a pixel's worth on most strips.
+const SETTLED: f64 = 1.05;
+
+/// The tallest of `values`, and never under SCALE_FLOOR.
+fn tallest(values: &[f64]) -> f64 {
+    values.iter().copied().fold(SCALE_FLOOR, f64::max)
+}
+
+/// The robust top of `values`: the tallest bar not far over the fifth
+/// tallest, with room over it. See ROBUST_LEFT_OUT and ROBUST_FAR.
+fn robust_top(values: &[f64]) -> f64 {
+    if values.len() <= ROBUST_LEFT_OUT * 4 {
+        return tallest(values);
+    }
+    let mut v = values.to_vec();
+    v.sort_by(|a, b| b.total_cmp(a));
+    let fifth = v[ROBUST_LEFT_OUT];
+    let kept = v[..=ROBUST_LEFT_OUT]
+        .iter()
+        .copied()
+        .find(|x| *x <= fifth * ROBUST_FAR)
+        .unwrap_or(fifth);
+    (kept * ROBUST_HEADROOM).max(SCALE_FLOOR)
+}
+
+/// The smallest of the dial's marks at or over a rate of `per_second`, as
+/// a rate a second: 30, 300 and 3000 CPM, and on past the dial in decades.
+///
+/// THE DIAL'S MARKS AND NOT ROUND NUMBERS OF ITS OWN, because the strip
+/// and the dial sit one over the other and are about one room: a top at
+/// 300 is a bar as tall as the strip reading what the dial's two-thirds
+/// tick reads. Past 3000 the dial pegs; the strip goes on by tens, since a
+/// bar has to stand somewhere.
+fn band_top(per_second: f64) -> f64 {
+    let cpm = per_second.max(0.0) * 60.0;
+    let mut mark = DIAL_FLOOR * 10.0;
+    while mark < cpm {
+        mark *= 10.0;
+    }
+    mark / 60.0
+}
+
+/// A held level, `held`, moved toward `target` over `dt` seconds: up at
+/// once, and down IN PROPORTION, with a time constant of `tau`.
+///
+/// IN PROPORTION AND NOT IN COUNTS. The old hold closed the same fraction
+/// of the DIFFERENCE each second, so after a spike of a thousand the top
+/// spent its first half minute coming down through hundreds -- falling
+/// fast where nothing was to be seen, and arriving at the room's own level
+/// on the same curve as everything else. Moving the LOGARITHM closes the
+/// same fraction of the RATIO instead, so every decade of the fall takes
+/// the same time, and the last decade -- the one the room is in -- is no
+/// slower than the first.
+fn sink(held: f64, target: f64, dt: f64, tau: f64) -> f64 {
+    if !(held > 0.0) || !(target > 0.0) || target >= held {
+        return target;
+    }
+    let k = 1.0 - (-dt.max(0.0) / tau).exp();
+    (held.ln() + (target.ln() - held.ln()) * k).exp()
+}
+
+/// The cascade's scale: the mode it is in, how a value becomes a height,
+/// how the drum's ink is scaled, and the top it has come to.
+#[derive(Debug, Clone, Copy)]
+struct Scale {
+    mode: ScaleMode,
+    mapping: Mapping,
+    ink: Ink,
+    /// The level the hold sinks from: the tallest bar for HOLD, the robust
+    /// top for ROBUST and BANDS.
+    held: f64,
+    /// What the strip is drawn to.
+    top: f64,
+    /// What the top would be with no hold at all: where a settling scale is
+    /// going, and what tells it that it is.
+    target: f64,
+}
+
+impl Scale {
+    fn new(mode: ScaleMode, mapping: Mapping, ink: Ink) -> Scale {
+        Scale { mode, mapping, ink, held: 0.0, top: SCALE_FLOOR, target: SCALE_FLOOR }
+    }
+
+    /// Another second of the strip: `values` are every bar on it, and `dt`
+    /// the seconds since the last.
+    fn step(&mut self, values: &[f64], dt: f64) {
+        match self.mode {
+            ScaleMode::Hold => {
+                self.target = tallest(values);
+                self.held = sink(self.held, self.target, dt, PEAK_TAU);
+                self.top = self.held;
+            }
+            ScaleMode::Robust => {
+                self.target = robust_top(values);
+                self.held = sink(self.held, self.target, dt, PEAK_TAU);
+                self.top = self.held;
+            }
+            // HELD BEFORE IT IS ROUNDED, so the band does not flap. A robust
+            // top sitting on a mark would put the strip a decade up and
+            // down every other second; held, it steps up at once and comes
+            // down only once the hold has sunk under the mark below.
+            ScaleMode::Bands => {
+                let robust = robust_top(values);
+                self.held = sink(self.held, robust, dt, PEAK_TAU);
+                self.target = band_top(robust);
+                self.top = band_top(self.held);
+            }
+            ScaleMode::Fit => {
+                self.target = tallest(values);
+                self.held = self.target;
+                self.top = self.target;
+            }
+            ScaleMode::Lock => {}
+        }
+    }
+
+    /// The next mode. THE NEW ONE BEGINS FROM THE TOP AS DRAWN, so the
+    /// strip does not jump on the keypress: it moves from there by its new
+    /// rule as the seconds come, and LOCK holds exactly what was on the
+    /// glass when the key went down.
+    fn turn(&mut self) {
+        self.mode = self.mode.next();
+        self.held = self.top;
+        self.target = self.top;
+    }
+
+    /// Whether the top is still on its way down to where it is going, which
+    /// the strip says, so a sinking scale is not read as a falling rate.
+    fn settling(&self) -> bool {
+        matches!(self.mode, ScaleMode::Hold | ScaleMode::Robust | ScaleMode::Bands)
+            && self.top > self.target * SETTLED
+    }
+}
+
+/// Whether a bar of `value` is over the top of a strip drawn to `top`, and
+/// so drawn to the top with a caret on it.
+fn clipped(value: f64, top: f64) -> bool {
+    value > top * (1.0 + 1e-9)
+}
+
+/// The room's own rate, a second a tube: the longest average that has an
+/// answer, which is where the symlog bends. Never under one count a minute.
+///
+/// THE LONGEST, because the knee is the level the strip is drawn AROUND,
+/// and a knee that moved with the last half minute would be the moving
+/// scale this is not supposed to have.
+fn knee_of(averages: &[(f64, Option<f64>, Option<f64>)]) -> f64 {
+    averages
+        .iter()
+        .rev()
+        .find_map(|(_, mean, _)| *mean)
+        .map_or(1.0, |cpm| cpm.max(1.0))
+        / 60.0
+}
+
+/// How far up a strip drawn to `top` a bar of `value` stands, from nought
+/// to one, and held there at the ends.
+fn lift(value: f64, top: f64, mapping: Mapping, knee: f64) -> f64 {
+    if !(value > 0.0) || !(top > 0.0) {
+        return 0.0;
+    }
+    let f = match mapping {
+        Mapping::Linear => value / top,
+        Mapping::Symlog => {
+            let k = knee.max(1e-9);
+            (value / k).asinh() / (top / k).asinh()
+        }
+    };
+    f.clamp(0.0, 1.0)
+}
+
+/// The value a strip drawn to `top` has at `fraction` of its height: the
+/// inverse of `lift`, which the tests hold it to.
+#[cfg(test)]
+fn unlift(fraction: f64, top: f64, mapping: Mapping, knee: f64) -> f64 {
+    let f = fraction.clamp(0.0, 1.0);
+    match mapping {
+        Mapping::Linear => f * top,
+        Mapping::Symlog => {
+            let k = knee.max(1e-9);
+            k * (f * (top / k).asinh()).sinh()
+        }
+    }
+}
+
+/// Where the ticks up the strip are, as rates a second, lowest first.
+///
+/// LINEAR: even steps of one, two or five times a power of ten, in CPM,
+/// three to five of them under the top. SYMLOG: the dial's marks -- 3, 30,
+/// 300 CPM and on -- because those are the decades the mapping spaces
+/// evenly, and the numbers the dial is already read in. Either way a tick
+/// too close to the one under it for its words to fit is left out.
+fn strip_ticks(top: f64, mapping: Mapping, knee: f64) -> Vec<f64> {
+    let top_cpm = top * 60.0;
+    let mut out: Vec<f64> = Vec::new();
+    match mapping {
+        Mapping::Linear => {
+            let rough = top_cpm / 4.0;
+            let power = 10f64.powf(rough.max(1e-9).log10().floor());
+            let step = [1.0, 2.0, 5.0, 10.0]
+                .iter()
+                .map(|m| m * power)
+                .find(|s| top_cpm / s <= 5.0)
+                .unwrap_or(10.0 * power);
+            let mut v = step;
+            while v <= top_cpm * (1.0 + 1e-9) {
+                out.push(v / 60.0);
+                v += step;
+            }
+        }
+        Mapping::Symlog => {
+            let mut mark = DIAL_FLOOR;
+            while mark <= top_cpm * (1.0 + 1e-9) {
+                out.push(mark / 60.0);
+                mark *= 10.0;
+            }
+        }
+    }
+    let mut kept: Vec<f64> = Vec::new();
+    for v in out {
+        let f = lift(v, top, mapping, knee);
+        if kept.last().is_none_or(|w| f - lift(*w, top, mapping, knee) >= 0.12) && f >= 0.06 {
+            kept.push(v);
+        }
+    }
+    kept
+}
+
+/// How tall a tick's words are, in the layer over the counts.
+const TICK_WORDS_H: f32 = 11.0;
+
+/// The two portions of the counts' share that put a tick's words across
+/// its line, for a tick `fraction` of the way up, in a share `region`
+/// pixels high, with words `label` pixels high.
+///
+/// THE SHARE IS NOT THE STRIP. The layer the words are in begins under
+/// the captions, which cover the top of the strip less its band of log
+/// ticks, and ends two pixels under its floor, where the canvas leaves a
+/// margin: so the strip is eight pixels taller than the share, and a tick
+/// placed by its fraction of the share stood up to fifteen pixels off its
+/// line at the top. Solved for where the words' middle should be, from
+/// the share's own height -- an estimate, but an error in it moves a
+/// tick's words by that error times how far the fraction is from right,
+/// which is a pixel or two. A tick under the captions has its words at the
+/// head of the share, which is as near as they can be.
+fn tick_portions(fraction: f64, region: f32, label: f32) -> (u16, u16) {
+    let (over, under) = ((ROW_H - 3.0) as f64, 2.0f64);
+    let (r, l, f) = (region.max(label + 1.0) as f64, label as f64, fraction.clamp(0.0, 1.0));
+    let middle = r - under - f * (r + over - under);
+    let w = ((middle - l / 2.0) / (r - l)).clamp(0.0, 1.0);
+    (((w * 1000.0).round() as u16).max(1), (((1.0 - w) * 1000.0).round() as u16).max(1))
+}
+
+/// A rate a second as the CPM it is: whole counts a minute, and a tenth
+/// under ten where the tenth is there.
+///
+/// NO "k". A spike over the top is said in full -- 18401, not 18k --
+/// because the number it is said in is the one somebody looks for in the
+/// log afterwards, and the report gives it to the count.
+fn cpm_words(per_second: f64) -> String {
+    let cpm = per_second * 60.0;
+    if cpm >= 10.0 || cpm == cpm.round() {
+        format!("{:.0}", cpm)
+    } else {
+        format!("{:.1}", cpm)
+    }
+}
+
+/// What `--scale`, `--symlog` and `--ink` asked the window to start in.
+static START_SCALE: std::sync::OnceLock<Scale> = std::sync::OnceLock::new();
 
 // ---------------------------------------------------------------- messages ---
 
@@ -1452,9 +1912,6 @@ struct Snapshot {
     headline_sigma: Option<f64>,
     now: u32,
     total: u64,
-    /// The cascade's vertical scale, held so it does not breathe. See
-    /// PEAK_TAU.
-    peak: f64,
     /// Mean gap between one tube's sample and the next tube's, in seconds.
     /// Half a second is the ideal interleave; see `phase_note`.
     phase: Option<f64>,
@@ -1519,6 +1976,12 @@ enum Message {
     /// A tile or a paper was clicked, or `d` or `m` pressed: open what is
     /// a tile, tuck away what is open.
     Fold(Fold),
+    /// `s`: the cascade's next scale mode. See `ScaleMode`.
+    TurnScale,
+    /// `l`: the cascade's bars from linear to symlog and back. See `Mapping`.
+    TurnMapping,
+    /// `i`: the drum's ink to the loudest, or capped. See `Ink`.
+    TurnInk,
     /// `--shot`: the wait is over, and then the picture the renderer made.
     Shoot,
     Shot(iced::window::Screenshot),
@@ -1547,6 +2010,9 @@ struct App {
     /// has said; None is the default, which `fold_open` has.
     days_open: Option<bool>,
     months_open: Option<bool>,
+    /// The cascade's scale, and when it last took a step. See `Scale`.
+    strip_scale: Scale,
+    stepped: Option<Instant>,
 }
 
 impl App {
@@ -1564,6 +2030,11 @@ impl App {
                 temp_wanted: SHOW.get().is_some_and(|s| s[2] == Some(true)),
                 days_open: SHOW.get().and_then(|s| s[0]),
                 months_open: SHOW.get().and_then(|s| s[1]),
+                strip_scale: START_SCALE
+                    .get()
+                    .copied()
+                    .unwrap_or(Scale::new(ScaleMode::Hold, Mapping::Linear, Ink::Loudest)),
+                stepped: None,
             },
             iced::Task::none(),
         )
@@ -1585,7 +2056,33 @@ impl App {
                         self.temp_wanted = false;
                     }
                 }
+                // THE SCALE TAKES ITS STEP HERE, where the key that chooses
+                // it lands, and not in the feed, which cannot know which top
+                // is wanted. By the clock and not by the count of snapshots,
+                // so a hold sinks over half a minute however often they come.
+                let now = Instant::now();
+                let dt = self
+                    .stepped
+                    .map_or(1.0, |t| now.duration_since(t).as_secs_f64())
+                    .clamp(0.0, 5.0);
+                self.stepped = Some(now);
+                let values: Vec<f64> =
+                    s.strip.iter().flat_map(|t| t.values.iter().flatten()).copied().collect();
+                self.strip_scale.step(&values, dt);
                 self.shot = Some(*s);
+            }
+            Message::TurnScale => self.strip_scale.turn(),
+            Message::TurnMapping => {
+                self.strip_scale.mapping = match self.strip_scale.mapping {
+                    Mapping::Linear => Mapping::Symlog,
+                    Mapping::Symlog => Mapping::Linear,
+                }
+            }
+            Message::TurnInk => {
+                self.strip_scale.ink = match self.strip_scale.ink {
+                    Ink::Loudest => Ink::Capped,
+                    Ink::Capped => Ink::Loudest,
+                }
             }
             Message::Fold(what) => {
                 let have = |rows: fn(&Snapshot) -> &Arc<Vec<Option<LongRow>>>| {
@@ -1682,7 +2179,11 @@ impl App {
             // AND THREE MORE, PLAIN IN THE SAME WAY: `d` and `m` for the day
             // paper and the month paper, and `t` for the temperature drum,
             // which a click on a tile, a paper or a thermometer also opens
-            // and tucks away.
+            // and tucks away. And three for how things are drawn: `s` turns
+            // the cascade's scale mode, `l` its bars between linear and
+            // symlog, and `i` the drum's ink between the loudest and capped.
+            // These three are the window's own; `watch` in a terminal does
+            // not have them.
             //
             // NOT WHILE A PICTURE IS BEING TAKEN. A new window is given the
             // keyboard, and whatever was being typed at the desk when
@@ -1699,6 +2200,9 @@ impl App {
                         iced::keyboard::Key::Character("t") => Some(Message::Temp(None)),
                         iced::keyboard::Key::Character("d") => Some(Message::Fold(Fold::Days)),
                         iced::keyboard::Key::Character("m") => Some(Message::Fold(Fold::Months)),
+                        iced::keyboard::Key::Character("s") => Some(Message::TurnScale),
+                        iced::keyboard::Key::Character("l") => Some(Message::TurnMapping),
+                        iced::keyboard::Key::Character("i") => Some(Message::TurnInk),
                         _ => None,
                     }
                 }
@@ -1893,7 +2397,8 @@ impl App {
             skin: self.skin.clone(),
             cluster: band_h,
             scale,
-            peak: s.peak,
+            strip_scale: self.strip_scale,
+            knee: knee_of(&s.averages),
             dials: faces.clone(),
             strip: s.strip.clone(),
             sources: s.sources.clone(),
@@ -2214,13 +2719,140 @@ impl App {
                 container(row![
                     begins,
                     Space::new().width(Fill),
-                    mono("period \u{b7} log").size(10).color(self.skin.faint),
+                    mono(if falls {
+                        format!(
+                            "period \u{b7} log \u{b7} ink {}",
+                            match self.strip_scale.ink {
+                                Ink::Loudest => "loudest",
+                                Ink::Capped => "capped",
+                            }
+                        )
+                    } else {
+                        "period \u{b7} log".to_string()
+                    })
+                    .size(10)
+                    .wrapping(text::Wrapping::None)
+                    .color(self.skin.faint),
                     Space::new().width(Fill),
                     mono(span_words(st.short)).size(10).color(self.skin.dim),
                 ])
                 .width(Length::FillPortion(share))
             });
         }
+
+        // ---- the strip's scale, its ticks, and what is over its top ----
+        //
+        // THREE KINDS OF WORDS ON THE COUNTS, in a layer of their own over
+        // the canvas, as every word on this panel is. In the top-left
+        // corner, which mode the scale is in, how the bars are lifted, and
+        // what the top is in CPM -- "settling" while a held top is still on
+        // its way down. At the right edge, each tick's CPM, straddling the
+        // line the canvas drew for it. And over the tallest bar the top has
+        // cut short, its value, with how many others there are.
+        //
+        // UNDER THE CAPTIONS, by the arithmetic the pointer's words use: a
+        // space as tall as the dials, the ground and the two caption rows,
+        // and then the counts' share. A tick's words are put across its line
+        // in that share by two portions solved for its height -- see
+        // `tick_portions` -- and one under the captions is held at the head
+        // of the share.
+        let sc = self.strip_scale;
+        let knee = knee_of(&s.averages);
+        let top_v = sc.top.max(1e-9);
+        // The counts' share in pixels, as near as the window can say: the
+        // same estimate the long papers are given their lines by.
+        let counts_px = (chart_room(self.size.height, band_h) - temp_h)
+            * (100 - ground_parts(falls)) as f32
+            / 100.0;
+        let plate = self.skin.bg;
+        let plated = move |words: String, ink: Color| {
+            // ADVANCED SHAPING, FOR THE CARET. These words begin with U+25B2,
+            // and basic shaping takes every glyph from the one face it was
+            // given: where that face is not DejaVu Sans Mono -- a Mac, which
+            // has none, and falls back to a face without the geometric
+            // shapes -- the label drew as its empty plate and nothing in it.
+            // Advanced shaping finds the glyph in whichever installed face
+            // has it.
+            container(
+                mono(words)
+                    .size(9)
+                    .wrapping(text::Wrapping::None)
+                    .shaping(text::Shaping::Advanced)
+                    .color(ink),
+            )
+                .padding([0, 3])
+                .style(move |_| container::Style {
+                    background: Some(Color { a: 0.78, ..plate }.into()),
+                    border: iced::Border { radius: 2.0.into(), ..iced::Border::default() },
+                    ..container::Style::default()
+                })
+        };
+        let corner_words = format!(
+            "{} \u{b7} {} \u{b7} top {} CPM{}",
+            sc.mode.name(),
+            sc.mapping.name(),
+            cpm_words(top_v),
+            if sc.settling() { " \u{b7} settling" } else { "" }
+        );
+        let corner_w = corner_words.chars().count() as f32 * 9.0 * ADVANCE + 8.0;
+        let corner = plated(corner_words, self.skin.dim);
+        let mut tick_layers = stack![].width(Fill).height(Fill);
+        for v in strip_ticks(top_v, sc.mapping, knee) {
+            let f = lift(v, top_v, sc.mapping, knee);
+            let (above, below) = tick_portions(f, counts_px, TICK_WORDS_H);
+            tick_layers = tick_layers.push(
+                column![
+                    Space::new().height(Length::FillPortion(above.max(1))),
+                    row![Space::new().width(Fill), plated(cpm_words(v), self.skin.faint)]
+                        .height(Length::Fixed(TICK_WORDS_H)),
+                    Space::new().height(Length::FillPortion(below.max(1))),
+                ]
+                .height(Fill),
+            );
+        }
+        // The tallest bar over the top, where it is across the panel.
+        let bar_w = panel_w / s.strip.iter().map(|t| t.columns).sum::<usize>().max(1) as f32;
+        let mut over_top: Option<(f64, f32)> = None;
+        let mut over_count = 0usize;
+        let mut before = 0usize;
+        for t in &s.strip {
+            for (i, v) in t.values.iter().enumerate() {
+                if let Some(v) = v.filter(|v| clipped(*v, top_v)) {
+                    over_count += 1;
+                    if over_top.is_none_or(|(w, _)| v > w) {
+                        over_top = Some((v, (before + i) as f32 * bar_w + bar_w / 2.0));
+                    }
+                }
+            }
+            before += t.columns;
+        }
+        let clipped_words: Element<Message> = match over_top {
+            Some((v, x)) => {
+                let words = if over_count > 1 {
+                    format!("\u{25b2} {} CPM, {} over", cpm_words(v), over_count)
+                } else {
+                    format!("\u{25b2} {} CPM", cpm_words(v))
+                };
+                let wide = words.chars().count() as f32 * 9.0 * ADVANCE + 8.0;
+                let left = if x + wide <= panel_w { (x - 4.0).max(0.0) } else { (x - wide).max(0.0) };
+                // A line under the corner's words if they would cover them.
+                let down = if left < corner_w + 4.0 { ROW_H } else { 0.0 };
+                column![
+                    Space::new().height(Length::Fixed(down)),
+                    row![Space::new().width(Length::Fixed(left)), plated(words, self.skin.warn)],
+                ]
+                .into()
+            }
+            None => Space::new().into(),
+        };
+        let strip_words: Element<Message> = column![
+            Space::new().height(Length::Fixed(band_h + temp_h)),
+            Space::new().height(Length::FillPortion(ground_parts(falls))),
+            Space::new().height(Length::Fixed(2.0 * ROW_H)),
+            container(stack![tick_layers, column![corner], clipped_words].width(Fill).height(Fill))
+                .height(Length::FillPortion(100 - ground_parts(falls))),
+        ]
+        .into();
 
         // ---- what the pointer is over ----------------------------------
         //
@@ -2539,7 +3171,7 @@ impl App {
             .push(container(axis).height(Length::Fixed(ROW_H)))
             .push(container(caps).height(Length::Fixed(ROW_H)))
             .push(Space::new().height(Length::FillPortion(100 - ground_parts(falls))));
-        let panel = stack![chart, over, glasses, tile_words, hover].height(Fill);
+        let panel = stack![chart, over, glasses, tile_words, strip_words, hover].height(Fill);
         // ---- the clock, the emission and its countdown, on ONE line -----
         //
         // FOUR LINES BECAME ONE, and the panel is denser for it. It used to
@@ -2857,8 +3489,10 @@ struct Chart {
     /// How big the faces are drawn, relative to their smallest. The widgets
     /// stacked over them are laid out from the same number.
     scale: f32,
-    /// The cascade's vertical scale, held steady by the feed. See PEAK_TAU.
-    peak: f64,
+    /// The cascade's scale, held by the window: see `Scale`. And the
+    /// room's own rate, which the symlog bends at: see `knee_of`.
+    strip_scale: Scale,
+    knee: f64,
     dials: Vec<Face>,
     strip: Vec<Tier>,
     /// Which tube the newest samples came from, for the finest tier.
@@ -3711,9 +4345,12 @@ impl Chart {
         // THE HELD SCALE, not the tallest bar in view. Taking the maximum
         // afresh each frame made the strip breathe -- every burst rescaled it
         // and every quiet second rescaled it back, so nothing on it stood
-        // still long enough to be read. The feed holds the top and lets it
-        // sink slowly; see PEAK_TAU.
-        let peak = self.peak.max(1.0);
+        // still long enough to be read. The window holds the top by the rule
+        // somebody chose with `s`, and a bar's height is its value by the
+        // mapping chosen with `l`: see `Scale`, `lift`.
+        let sc = self.strip_scale;
+        let top_v = sc.top.max(1e-9);
+        let lifted = |v: f64| lift(v, top_v, sc.mapping, self.knee) as f32;
         let tick = 3.0f32;
         // WHATEVER IS LEFT, SPLIT THREE TO TWO. The panel grows with the
         // window rather than leaving a band of empty grey under the table,
@@ -3721,7 +4358,20 @@ impl Chart {
         // watch second by second. See `regions`, which does the splitting.
         let top = room.0;
         let height = (room.1 - tick).max(1.0);
+        let floor = top + tick + height;
         let mut x0 = 0.0f32;
+
+        // THE TICKS UP THE STRIP, faint, under the bars: where the words at
+        // its right edge are. On a symlog strip they are the dial's marks,
+        // and they are what makes its heights readable at all -- the same
+        // gap between two ticks is a different number of counts every time.
+        for v in strip_ticks(top_v, sc.mapping, self.knee) {
+            frame.fill_rectangle(
+                iced::Point::new(0.0, floor - lifted(v) * height),
+                iced::Size::new(bounds.width, 1.0),
+                Color { a: 0.16, ..self.skin.dim },
+            );
+        }
 
         for (ti, tier) in self.strip.iter().enumerate() {
             let w = tier.columns as f32 * bar;
@@ -3766,7 +4416,8 @@ impl Chart {
                 if *v <= 0.0 {
                     continue;
                 }
-                let h = (*v / peak) as f32 * height;
+                let over = clipped(*v, top_v);
+                let h = lifted(*v) * height;
                 let tint = if finest {
                     // The sources run to the newest sample, as the tier does.
                     let back = tier.columns - i;
@@ -3785,6 +4436,22 @@ impl Chart {
                     iced::Size::new((bar - 0.6).max(1.0), h),
                     tint,
                 );
+                // A BAR OVER THE TOP IS SAID TO BE, and not drawn as if the
+                // top were its height. A caret on it, in the warning colour,
+                // as wide as the bar or six pixels if the bar is narrower:
+                // the strip is full height there because the bar went
+                // further, and its value is in the words over it.
+                if over {
+                    let cx = x0 + (i as f32 + 0.5) * bar;
+                    let half = (bar * 0.5).max(3.0);
+                    let caret = canvas::Path::new(|b| {
+                        b.move_to(iced::Point::new(cx, top + tick));
+                        b.line_to(iced::Point::new(cx + half, top + tick + 6.0));
+                        b.line_to(iced::Point::new(cx - half, top + tick + 6.0));
+                        b.close();
+                    });
+                    frame.fill(&caret, self.skin.warn);
+                }
             }
             // Over the fine tier, a tick where each log row closes: the frames
             // the log is cut into, scrolling left with the counts.
@@ -3821,7 +4488,7 @@ impl Chart {
             for (i, v) in line.iter().enumerate() {
                 match v {
                     Some(v) => {
-                        let h = ((*v / peak) as f32).min(1.0) * height;
+                        let h = lifted(*v) * height;
                         runs.last_mut().unwrap().push(iced::Point::new(
                             x0 + (i as f32 + 0.5) * bar,
                             top + tick + height - h,
@@ -3854,6 +4521,23 @@ impl Chart {
             );
         }
 
+        // A SCALE ON ITS WAY DOWN IS SAID TO BE. While a held top is still
+        // sinking toward where the bars would put it, a dashed line runs
+        // along it, and the words in the corner say "settling": so a strip
+        // whose bars grow while the room stays the same is not read as a
+        // room getting louder. Gone the moment the top has arrived.
+        if sc.settling() {
+            let mut x = 0.0f32;
+            while x < bounds.width {
+                frame.fill_rectangle(
+                    iced::Point::new(x, top + tick),
+                    iced::Size::new(4.0f32.min(bounds.width - x), 1.0),
+                    Color { a: 0.55, ..self.skin.dim },
+                );
+                x += 8.0;
+            }
+        }
+
         // WHERE THE POINTER IS, ON THE LINE. A circle on the trend at the
         // bar the pointer is over -- or on the bar's own top, over the
         // interleave, which has no trend -- and a hair down to the floor,
@@ -3869,7 +4553,7 @@ impl Chart {
         let Some(value) = value else { return };
         let before: usize = self.strip[..k].iter().map(|t| t.columns).sum();
         let x = (before + i) as f32 * bar + bar / 2.0;
-        let y = top + tick + height - ((value / peak) as f32).min(1.0) * height;
+        let y = top + tick + height - lifted(value) * height;
         frame.fill_rectangle(
             iced::Point::new(x, y),
             iced::Size::new(1.0, top + tick + height - y),
@@ -4050,15 +4734,25 @@ impl Chart {
     /// The top of the paper's scale: the loudest thing on it, and never
     /// less than luck reaches. THE SPECTRUM IS DRAWN TO IT TOO, so that a
     /// peak in the spectrum stands as high as the same peak in a row.
+    ///
+    /// UNLESS THE INK IS CAPPED, with `i`: then no higher than four times
+    /// what luck reaches, so one loud row does not fade the rest. See
+    /// `drum::capped`. The spectrum in front is drawn to the same top either
+    /// way, so the front row and the rows over it still agree.
     fn loudest(&self, x_of: &impl Fn(f64) -> Option<f32>) -> f64 {
         let shown = self.fall.len().min(FALL_DEPTH);
-        self.fall
+        let loudest = self
+            .fall
             .iter()
             .take(shown)
             .flat_map(|row| row.bins.iter())
             .filter(|(period, _)| x_of(*period as f64).is_some())
             .map(|(_, power)| *power)
-            .fold(self.fall_luck, f32::max) as f64
+            .fold(self.fall_luck, f32::max) as f64;
+        match self.strip_scale.ink {
+            Ink::Loudest => loudest,
+            Ink::Capped => radbeeper::drum::capped(loudest, self.fall_luck),
+        }
     }
 
     /// Where a period is across the panel, for the spectrum and for the
@@ -4499,7 +5193,6 @@ fn feed() -> impl iced::futures::Stream<Item = Message> {
                 let mut was = Meters::default();
                 let mut metered = Instant::now();
                 let mut heard = Instant::now();
-                let mut peak_hold = 0.0f64;
                 // For the interleave measurement: when the previous sample
                 // landed, and which tube it came from.
                 let mut last: Option<(usize, f64)> = None;
@@ -4782,17 +5475,6 @@ fn feed() -> impl iced::futures::Stream<Item = Message> {
                         }
                         (strip, Vec::new(), n, clock_end - n)
                     };
-                    // The scale rises at once and sinks slowly: see PEAK_TAU.
-                    let tallest = strip
-                        .iter()
-                        .flat_map(|t| t.values.iter().flatten())
-                        .cloned()
-                        .fold(0.0f64, f64::max);
-                    peak_hold = if tallest > peak_hold {
-                        tallest
-                    } else {
-                        peak_hold + (tallest - peak_hold) * (1.0 - (-1.0f64 / PEAK_TAU).exp())
-                    };
                     let headline = mean_of(&all, HEADLINE, tubes)
                         .or_else(|| id.spans.last().and_then(|s| mean_of(&all, *s, tubes)));
                     // THE LOG, READ AGAIN EVERY FEW MINUTES and not every
@@ -4879,7 +5561,6 @@ fn feed() -> impl iced::futures::Stream<Item = Message> {
                         phase: (gaps.1 > 0 && answering_now > 1)
                             .then(|| gaps.0 / gaps.1 as f64),
                         strip,
-                        peak: peak_hold,
                         sources,
                         samples: (dropped + merged.len()) as i64,
                         every: log::DEFAULT_LOG_EVERY.round() as i64,
@@ -6007,5 +6688,228 @@ mod tests {
         assert_eq!(dial_fraction(Band::Attenuated.floor()), 0.0);
         let deadly = dial_fraction(Band::Deadly.floor());
         assert!((0.6..0.9).contains(&deadly), "deadly sits at {}", deadly);
+    }
+
+    // ---- the cascade's scale ------------------------------------------
+
+    /// A strip of 240 bars at a room's ordinary one-second counts, with the
+    /// November spike in it: one bar at 306 counts a second.
+    fn a_strip_with_a_spike() -> Vec<f64> {
+        let mut v: Vec<f64> = (0..240).map(|i| [0.0, 1.0, 0.0, 2.0, 1.0, 3.0][i % 6]).collect();
+        v[200] = 306.0;
+        v
+    }
+
+    #[test]
+    fn a_held_top_rises_at_once_and_sinks_in_proportion() {
+        assert_eq!(sink(2.0, 9.0, 1.0, PEAK_TAU), 9.0);
+        assert_eq!(sink(0.0, 3.0, 1.0, PEAK_TAU), 3.0);
+        // One time constant closes 1 - 1/e of the RATIO, whatever the size
+        // of the fall: from a thousand to ten as from ten to a tenth.
+        let big = sink(1000.0, 10.0, PEAK_TAU, PEAK_TAU);
+        let small = sink(10.0, 0.1, PEAK_TAU, PEAK_TAU);
+        let want = (-1.0f64).exp();
+        assert!(((big / 10.0).ln() / (100.0f64).ln() - want).abs() < 1e-9, "{}", big);
+        assert!(((small / 0.1).ln() / (100.0f64).ln() - want).abs() < 1e-9, "{}", small);
+        // And never under where it is going.
+        let mut h = 1000.0;
+        for _ in 0..600 {
+            h = sink(h, 2.0, 1.0, PEAK_TAU);
+            assert!(h >= 2.0);
+        }
+        assert!(h < 2.0 * SETTLED);
+    }
+
+    #[test]
+    fn the_robust_top_leaves_out_a_burst_and_not_a_source_carried_past() {
+        let v = a_strip_with_a_spike();
+        let top = robust_top(&v);
+        assert!((3.0..=5.0).contains(&top), "robust top {}", top);
+        assert!(clipped(306.0, top) && !clipped(3.0, top));
+        // Three seconds of it, as on 18 November, are a burst: left out.
+        let mut three = v.clone();
+        three[201] = 290.0;
+        three[202] = 280.0;
+        assert!(robust_top(&three) <= 5.0, "{}", robust_top(&three));
+        // Eight seconds of a source carried past the tube are not, and set
+        // the top.
+        let mut eight = v.clone();
+        for b in &mut eight[200..208] {
+            *b = 280.0;
+        }
+        assert!(robust_top(&eight) > 280.0);
+        // Four bars of a burst on a strip only sixty bars full -- the first
+        // minutes of a window -- are left out all the same.
+        let mut young: Vec<f64> = v[..60].to_vec();
+        young[50..54].copy_from_slice(&[306.0, 290.0, 150.0, 75.0]);
+        assert!(robust_top(&young) <= 5.0, "{}", robust_top(&young));
+        // A quiet room clips nothing of its own: twenty counts a minute,
+        // one-second bars mostly nought or one, and a dozen seconds of two
+        // or three -- luck, not bursts -- all stand under the top.
+        let mut room: Vec<f64> = (0..240).map(|i| [0.0, 0.0, 1.0][i % 3]).collect();
+        for k in 0..12 {
+            room[k * 17] = if k % 3 == 0 { 3.0 } else { 2.0 };
+        }
+        let top = robust_top(&room);
+        assert!(room.iter().all(|v| !clipped(*v, top)), "top {} clips the room", top);
+        // ...and the burst put into it is still left out.
+        room[230] = 118.0;
+        assert!(clipped(118.0, robust_top(&room)) && !clipped(3.0, robust_top(&room)));
+        // Too few bars to leave any out of: the tallest, as the hold.
+        assert_eq!(robust_top(&[2.0, 306.0, 1.0]), 306.0);
+        assert_eq!(robust_top(&[]), SCALE_FLOOR);
+    }
+
+    #[test]
+    fn the_bands_are_the_dials_marks_in_counts_a_second() {
+        assert_eq!(band_top(0.2), 0.5); // 12 CPM: under the 30 mark
+        assert_eq!(band_top(0.5), 0.5); // 30 CPM is the mark itself
+        assert_eq!(band_top(0.6), 5.0); // 36 CPM: up to 300
+        assert_eq!(band_top(49.0), 50.0); // 2940 CPM: 3000, the dial's top
+        assert_eq!(band_top(60.0), 500.0); // 3600: past the dial, a decade on
+        assert_eq!(band_top(0.0), 0.5);
+    }
+
+    #[test]
+    fn each_mode_draws_the_spike_as_it_says_it_will() {
+        let v = a_strip_with_a_spike();
+        let quiet: Vec<f64> = v.iter().map(|x| x.min(3.0)).collect();
+        let new = |m| Scale::new(m, Mapping::Linear, Ink::Loudest);
+
+        // HOLD: the spike is the top, and it takes its time going.
+        let mut hold = new(ScaleMode::Hold);
+        hold.step(&v, 1.0);
+        assert_eq!(hold.top, 306.0);
+        hold.step(&quiet, 1.0);
+        assert!(hold.top > 250.0 && hold.settling());
+        for _ in 0..300 {
+            hold.step(&quiet, 1.0);
+        }
+        assert!(!hold.settling() && hold.top < 3.0 * SETTLED, "{}", hold.top);
+
+        // ROBUST: the spike is over the top from the first second.
+        let mut robust = new(ScaleMode::Robust);
+        robust.step(&v, 1.0);
+        assert!(robust.top < 10.0 && clipped(306.0, robust.top));
+        assert!(!robust.settling());
+
+        // BANDS: a mark, and the one over the robust top.
+        let mut bands = new(ScaleMode::Bands);
+        bands.step(&v, 1.0);
+        assert_eq!(bands.top, 5.0); // 300 CPM
+        assert!(clipped(306.0, bands.top));
+
+        // FIT: exactly the tallest, now, and nothing held.
+        let mut fit = new(ScaleMode::Fit);
+        fit.step(&v, 1.0);
+        assert_eq!(fit.top, 306.0);
+        fit.step(&quiet, 1.0);
+        assert_eq!(fit.top, 3.0);
+        assert!(!fit.settling());
+
+        // LOCK: what was on the glass when the key went down, whatever comes.
+        let mut lock = new(ScaleMode::Fit);
+        lock.step(&quiet, 1.0);
+        lock.turn();
+        assert_eq!(lock.mode, ScaleMode::Lock);
+        lock.step(&v, 1.0);
+        assert_eq!(lock.top, 3.0);
+        assert!(clipped(306.0, lock.top) && !lock.settling());
+    }
+
+    #[test]
+    fn a_new_mode_starts_from_the_top_on_the_glass() {
+        let v = a_strip_with_a_spike();
+        let mut sc = Scale::new(ScaleMode::Hold, Mapping::Linear, Ink::Loudest);
+        sc.step(&v, 1.0);
+        sc.turn();
+        assert_eq!(sc.mode, ScaleMode::Robust);
+        // No jump on the keypress: the next step sinks from 306, not from
+        // the robust top, and says it is settling.
+        sc.step(&v, 1.0);
+        assert!(sc.top > 250.0 && sc.settling(), "{}", sc.top);
+        let mut m = ScaleMode::Hold;
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            seen.push(m.name());
+            assert_eq!(ScaleMode::parse(m.name()), Some(m));
+            m = m.next();
+        }
+        assert_eq!(m, ScaleMode::Hold);
+        assert_eq!(seen, ["hold", "robust", "bands", "fit", "lock"]);
+        assert_eq!(ScaleMode::parse("Robust"), Some(ScaleMode::Robust));
+        assert_eq!(ScaleMode::parse("tall"), None);
+    }
+
+    #[test]
+    fn symlog_is_straight_through_nought_and_a_logarithm_over_the_knee() {
+        let (top, knee) = (306.0, 0.25);
+        for m in [Mapping::Linear, Mapping::Symlog] {
+            assert_eq!(lift(0.0, top, m, knee), 0.0);
+            assert_eq!(lift(top, top, m, knee), 1.0);
+            assert_eq!(lift(2.0 * top, top, m, knee), 1.0);
+            for v in [0.01, 0.25, 1.0, 3.0, 30.0, 300.0] {
+                let back = unlift(lift(v, top, m, knee), top, m, knee);
+                assert!((back - v).abs() < 1e-9 * v.max(1.0), "{:?} {} -> {}", m, v, back);
+            }
+        }
+        // Under the knee it is as near linear as makes no difference...
+        let a = lift(0.01, top, Mapping::Symlog, knee);
+        let b = lift(0.02, top, Mapping::Symlog, knee);
+        assert!((b / a - 2.0).abs() < 0.01, "{}", b / a);
+        // ...and over it each decade has the same height.
+        let d1 = lift(30.0, top, Mapping::Symlog, knee) - lift(3.0, top, Mapping::Symlog, knee);
+        let d2 = lift(300.0, top, Mapping::Symlog, knee) - lift(30.0, top, Mapping::Symlog, knee);
+        assert!((d1 - d2).abs() < 0.01, "{} {}", d1, d2);
+        // A background second is a bar you can see under the spike's top on
+        // symlog, and a pixel or two on linear.
+        assert!(lift(1.0, top, Mapping::Symlog, knee) > 0.25);
+        assert!(lift(1.0, top, Mapping::Linear, knee) < 0.01);
+    }
+
+    #[test]
+    fn the_ticks_are_round_on_linear_and_the_dials_marks_on_symlog() {
+        let cpm = |t: Vec<f64>| t.iter().map(|v| (v * 60.0).round() as i64).collect::<Vec<_>>();
+        assert_eq!(cpm(strip_ticks(5.0, Mapping::Linear, 0.25)), [100, 200, 300]);
+        // 3 CPM is a fortieth of the way up under a spike's top, too near
+        // the floor for its words, and left out.
+        assert_eq!(cpm(strip_ticks(306.0, Mapping::Symlog, 0.25)), [30, 300, 3000]);
+        assert_eq!(cpm(strip_ticks(5.0, Mapping::Symlog, 0.25)), [30, 300]);
+        // In a quieter room the knee is lower, the decades under it get
+        // their height, and 3 CPM is far enough up to be named.
+        assert_eq!(cpm(strip_ticks(5.0, Mapping::Symlog, 0.05)), [3, 30, 300]);
+        // Ticks crowded together are thinned so their words fit.
+        let t = strip_ticks(306.0, Mapping::Symlog, 0.25);
+        for w in t.windows(2) {
+            let gap = lift(w[1], 306.0, Mapping::Symlog, 0.25)
+                - lift(w[0], 306.0, Mapping::Symlog, 0.25);
+            assert!(gap >= 0.12, "{:?}", t);
+        }
+        assert_eq!(
+            knee_of(&[(3.0, Some(40.0), None), (30.0, Some(14.0), None), (300.0, None, None)]),
+            14.0 / 60.0
+        );
+        assert_eq!(knee_of(&[]), 1.0 / 60.0);
+        assert_eq!(cpm_words(306.677), "18401");
+        assert_eq!(cpm_words(5.0), "300");
+        assert_eq!(cpm_words(3162.0), "189720");
+        assert_eq!(cpm_words(0.05), "3");
+    }
+
+    #[test]
+    fn a_ticks_words_are_across_its_line() {
+        // The layer's share of a strip whose floor is `r - 2` and whose top
+        // is `-(ROW_H - 3)`, in the share's own pixels.
+        let (r, l) = (300.0f32, TICK_WORDS_H);
+        let over = (ROW_H - 3.0) as f64;
+        for f in [0.06, 0.25, 0.5, 0.75, 0.9] {
+            let (a, b) = tick_portions(f, r, l);
+            let top = (a as f64 / (a + b) as f64) * (r - l) as f64;
+            let middle = top + l as f64 / 2.0;
+            let line = (r as f64 - 2.0) - f * (r as f64 - 2.0 + over);
+            assert!((middle - line).abs() < 1.0, "f {}: words at {} for a line at {}", f, middle, line);
+        }
+        // A tick under the captions has its words at the head of the share.
+        assert_eq!(tick_portions(1.0, r, l).0, 1);
     }
 }

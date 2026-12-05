@@ -22,6 +22,18 @@ The window follows the desktop's light or dark theme, and fits whatever
 space it is given: in a small window the table goes first and the charts
 last.
 
+**Added 4 December 2026: the counts' scale and the drum's ink.**
+
+- **`s` turns the counts' scale** through hold, robust, bands, fit and lock,
+  and the strip's top-left corner says which it is in and where its top is.
+  In robust, bands and lock a bar taller than the top gets a caret and its
+  value, instead of flattening every other bar. See
+  [The counts](reading-the-counts.md#the-scale-s-and-l).
+- **`l` turns the counts' bars** between linear and symlog, which puts a
+  quiet second and a spike on one strip.
+- **`i` caps the drum's ink**, so one loud row does not fade the rest. See
+  [Reading the drum as a landscape](reading-the-drum-as-a-landscape.md).
+
 **Added 16 November 2026: the thermometer, the tiles and the long papers.**
 
 - **The thermometer**, top right, is the counter's own, on a scale from 50 to

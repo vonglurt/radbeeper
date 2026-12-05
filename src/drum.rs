@@ -237,6 +237,31 @@ pub fn loudest(rows: &[crate::analysis::TrailRow], axis: &[Stretch], luck: f32) 
         .fold(luck, f32::max) as f64
 }
 
+/// How many times what luck reaches the capped ink saturates at.
+pub const INK_CAP: f32 = 4.0;
+
+/// The top of the paper's scale with the ink CAPPED: the loudest thing on
+/// it, but never more than INK_CAP times the luck line, and never less than
+/// the line itself.
+///
+/// ONE LOUD ROW FADED EVERY OTHER. `loudest` draws the whole paper to its
+/// loudest point, so the minutes after a burst -- one row standing ten
+/// times over luck -- were minutes in which every other row was a faint
+/// line along its own foot, and a rhythm at twice luck that had been plain
+/// a moment before could not be found. Capped, a row at four times luck
+/// already rises the whole reach and anything louder stands as high and no
+/// higher (`analysis::gain` holds it at one), so the quiet rows keep their
+/// heights whatever has passed; what is louder still is told by the pen,
+/// whose colour and width are against the luck line and not this top.
+///
+/// It is the alternative, not the rule: a paper drawn to its loudest is
+/// the one where the tallest ridge is the loudest thing in it, which is a
+/// promise this breaks.
+pub fn capped(loudest: f64, luck: f32) -> f64 {
+    let luck = luck as f64;
+    loudest.min(luck * INK_CAP as f64).max(luck)
+}
+
 /// How strongly a whole row is inked, from nought to one.
 ///
 /// AS BRIGHT AS THE ROOM COUNTED, and a little fainter for being older. A
@@ -305,6 +330,23 @@ mod tests {
         assert_eq!(loudest(&rows, &axis, 7.0), 12.0);
         assert_eq!(loudest(&rows, &axis, 20.0), 20.0);
         assert_eq!(loudest(&[], &axis, 7.0), 7.0);
+    }
+
+    #[test]
+    fn capped_ink_stops_at_four_lucks_and_never_under_one() {
+        // One loud row, at ten times luck, sets no more than four.
+        assert_eq!(capped(20.0, 2.0), 8.0);
+        // Under the cap, it is the loudest as it was.
+        assert_eq!(capped(5.0, 2.0), 5.0);
+        // And never under the luck line, as `loudest` never is.
+        assert_eq!(capped(1.0, 2.0), 2.0);
+        // So a row at twice luck rises half again as far as it did under a
+        // paper drawn to the loud one.
+        let quiet = crate::analysis::gain(4.0, capped(20.0, 2.0));
+        let faded = crate::analysis::gain(4.0, 20.0);
+        assert!(quiet > faded * 1.3, "{} against {}", quiet, faded);
+        // And the loud one itself stands at the top and no higher.
+        assert_eq!(crate::analysis::gain(20.0, capped(20.0, 2.0)), 1.0);
     }
 
     #[test]
