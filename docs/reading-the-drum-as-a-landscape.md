@@ -45,6 +45,17 @@ adjusts itself: when a loud peak scrolls off the top, the rest grows to
 fill the room it left. Read height for shape and for comparison within the
 panel.
 
+**Press `i` to cap the ink.** One loud row sets the top for every row, so
+for the minutes it is on the paper everything else is a faint line along its
+own foot. With the ink capped (`ink capped` under the panel, at the end of
+the period axis's line), the top is never more than four times the luck
+line: anything as loud as that rises the whole reach and anything louder
+rises no higher, so the quiet rows keep their heights while a loud one
+passes. The colour still tells the loud one apart, because the colour was
+never against the top. Press `i` again for the paper drawn to its loudest,
+which is the one where the tallest ridge is always the loudest thing on it.
+`--ink capped` opens the window that way.
+
 **Colour** is a *hypsometric tint*: the elevation bands of a topographic
 map, where lowland is green, foothills yellow, highland brown and red, and
 summits white. Here the elevations are powers, fixed against **the luck
